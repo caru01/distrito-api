@@ -1,8 +1,24 @@
 const { redactSensitiveText, sendInternalError } = require('./src/http-errors');
+const { invalidateInitCache, registerHorariosInvalidator } = require('./src/init-cache');
 
 module.exports = function(app, pool, authenticateToken) {
   const DEFAULT_TIMEZONE = 'America/Bogota';
   const DAYS = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+  const HORARIOS_CACHE_TTL_MS = 60_000;
+
+  let horariosSnapshot = null;
+  let horariosExpiresAt = 0;
+  let horariosInflight = null;
+  let horariosGen = 0;
+
+  const invalidateHorariosCache = () => {
+    horariosGen += 1;
+    horariosSnapshot = null;
+    horariosExpiresAt = 0;
+    horariosInflight = null;
+  };
+
+  registerHorariosInvalidator(invalidateHorariosCache);
 
   const zonedParts = (date, timeZone) => {
     const parts = new Intl.DateTimeFormat('en-CA', {
@@ -48,10 +64,65 @@ module.exports = function(app, pool, authenticateToken) {
     return weekly.rows[0] || null;
   };
 
+  const loadHorariosSnapshot = async () => {
+    const nowMs = Date.now();
+    if (horariosSnapshot && nowMs < horariosExpiresAt) {
+      return horariosSnapshot;
+    }
+    if (horariosInflight) {
+      return horariosInflight;
+    }
+    const genAtStart = horariosGen;
+    horariosInflight = (async () => {
+      try {
+        const [configRes, weekRes, excRes] = await Promise.all([
+          pool.query('SELECT * FROM pedidos_app_horarios_config LIMIT 1'),
+          pool.query('SELECT * FROM pedidos_app_horarios ORDER BY id ASC'),
+          pool.query('SELECT * FROM pedidos_app_horarios_exceptions ORDER BY exception_date ASC'),
+        ]);
+        const exceptionsMap = new Map();
+        for (const row of excRes.rows || []) {
+          const key = row.exception_date instanceof Date
+            ? row.exception_date.toISOString().slice(0, 10)
+            : String(row.exception_date || '').slice(0, 10);
+          if (key) exceptionsMap.set(key, row);
+        }
+        const weeklyMap = new Map();
+        for (const row of weekRes.rows || []) {
+          if (row.day_of_week) weeklyMap.set(row.day_of_week, row);
+        }
+        const snap = {
+          config: configRes.rows[0] || null,
+          weekRows: weekRes.rows || [],
+          exceptionsMap,
+          weeklyMap,
+        };
+        if (genAtStart === horariosGen) {
+          horariosSnapshot = snap;
+          horariosExpiresAt = Date.now() + HORARIOS_CACHE_TTL_MS;
+        }
+        return snap;
+      } finally {
+        if (genAtStart === horariosGen) {
+          horariosInflight = null;
+        }
+      }
+    })();
+    return horariosInflight;
+  };
+
+  const resolveScheduleFromSnapshot = (snap, dateStr, dayName) => {
+    if (snap.exceptionsMap.has(dateStr)) {
+      const row = snap.exceptionsMap.get(dateStr);
+      return row.is_closed ? null : { ...row, is_active: true, is_exception: true };
+    }
+    return snap.weeklyMap.get(dayName) || null;
+  };
+
   const getHorariosStatus = async () => {
     try {
-      const configRes = await pool.query('SELECT * FROM pedidos_app_horarios_config LIMIT 1');
-      const config = configRes.rows[0] || { pre_open_minutes: 0, auto_close_minutes: 0, prep_time_minutes: 30, timezone: DEFAULT_TIMEZONE };
+      const snap = await loadHorariosSnapshot();
+      const config = snap.config || { pre_open_minutes: 0, auto_close_minutes: 0, prep_time_minutes: 30, timezone: DEFAULT_TIMEZONE };
       const timezone = config.timezone || DEFAULT_TIMEZONE;
       const now = new Date();
       const local = zonedParts(now, timezone);
@@ -59,10 +130,8 @@ module.exports = function(app, pool, authenticateToken) {
       previousUtcDate.setUTCDate(previousUtcDate.getUTCDate() - 1);
       const previousDate = dateKey(previousUtcDate);
       const previousDayName = DAYS[previousUtcDate.getUTCDay()];
-      const [todaySchedule, previousSchedule] = await Promise.all([
-        scheduleForDate(local.date, local.dayName),
-        scheduleForDate(previousDate, previousDayName),
-      ]);
+      const todaySchedule = resolveScheduleFromSnapshot(snap, local.date, local.dayName);
+      const previousSchedule = resolveScheduleFromSnapshot(snap, previousDate, previousDayName);
 
       const preOpen = Math.max(0, Number(config.pre_open_minutes) || 0);
       const autoClose = Math.max(0, Number(config.auto_close_minutes) || 0);
@@ -85,14 +154,12 @@ module.exports = function(app, pool, authenticateToken) {
         }
       }
 
-      const weekRes = await pool.query('SELECT * FROM pedidos_app_horarios ORDER BY id ASC');
-
       return {
         status: 'ok',
         isOpen: Boolean(activeSchedule),
         statusText: activeSchedule ? 'Abierto y recibiendo pedidos' : 'Cerrado (fuera del horario de pedidos)',
         currentSchedule: activeSchedule || todaySchedule,
-        horarios: weekRes.rows || [],
+        horarios: snap.weekRows,
         config: { ...config, timezone },
         localNow: `${local.date}T${local.time}:00`,
         timezone,
@@ -140,6 +207,7 @@ module.exports = function(app, pool, authenticateToken) {
         );
       }
       await client.query('COMMIT');
+      invalidateInitCache({ includeHorarios: true });
       res.json({ status: 'ok' });
     } catch(err) {
       await client.query('ROLLBACK').catch(() => {});
@@ -160,6 +228,7 @@ module.exports = function(app, pool, authenticateToken) {
         'UPDATE pedidos_app_horarios_config SET pre_open_minutes=$1, auto_close_minutes=$2, prep_time_minutes=$3, timezone=$4',
         [pre_open_minutes, auto_close_minutes, prep_time_minutes, DEFAULT_TIMEZONE]
       );
+      invalidateInitCache({ includeHorarios: true });
       res.json({ status: 'ok' });
     } catch(err) {
       return sendInternalError(res, err, 'No fue posible actualizar la configuración de horarios.', { component: 'horarios-api' });
@@ -179,6 +248,7 @@ module.exports = function(app, pool, authenticateToken) {
          RETURNING *`,
         [exception_date, description, is_closed, open_time, close_time]
       );
+      invalidateInitCache({ includeHorarios: true });
       res.json({ status: 'ok', exception: rows[0] });
     } catch(err) {
       return sendInternalError(res, err, 'No fue posible guardar la excepción de horario.', { component: 'horarios-api' });
@@ -188,11 +258,12 @@ module.exports = function(app, pool, authenticateToken) {
   app.delete('/api/pedidos/admin/horarios/exceptions/:id', authenticateToken, async (req, res) => {
     try {
       await pool.query('DELETE FROM pedidos_app_horarios_exceptions WHERE id = $1', [req.params.id]);
+      invalidateInitCache({ includeHorarios: true });
       res.json({ status: 'ok' });
     } catch(err) {
       return sendInternalError(res, err, 'No fue posible eliminar la excepción de horario.', { component: 'horarios-api' });
     }
   });
 
-  return { getHorariosStatus };
+  return { getHorariosStatus, invalidateHorariosCache, scheduleForDate };
 };

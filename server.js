@@ -41,6 +41,14 @@ try {
   // sharp opcional
 }
 const { httpError, isClientError, redactSensitiveText, sendInternalError } = require('./src/http-errors');
+const {
+  getCatalogSnapshot,
+  buildRenderedInit,
+  matchesIfNoneMatch,
+  invalidateInitCache,
+  createInitInvalidationMiddleware,
+  getInitCacheStats,
+} = require('./src/init-cache');
 
 const publicVapidKey = process.env.VAPID_PUBLIC_KEY;
 const privateVapidKey = process.env.VAPID_PRIVATE_KEY;
@@ -152,6 +160,7 @@ let getHorariosStatus = async () => ({ isOpen: false, statusText: 'No disponible
 let outboxReady = false;
 let crmWorkerReady = false;
 app.use(express.urlencoded({ limit: '25mb', extended: true }));
+app.use('/api/pedidos', createInitInvalidationMiddleware());
 
 const dbUrl = getDatabaseUrl();
 const pool = createPool();
@@ -1036,83 +1045,29 @@ app.get('/api/pedidos/init', async (req, res) => {
       });
     }
 
-    const { rows: products } = await pool.query(`
-      SELECT p.id, p.title, p.description, p.price, p.category, p.status, p.is_active, p.is_featured,
-             p.stock, p.track_stock, p.low_stock_threshold, p.inventory_unit, p.barcode,
-             p.rating_sum, p.rating_count, p.created_at, p.updated_at, p.sort_order, p.adicionales_ids, p.units_count,
-             p.image IS NOT NULL AS has_image,
-             COALESCE(sales.total_sold, 0)::int AS sales_count
-      FROM pedidos_app_products p
-      LEFT JOIN (
-        SELECT 
-          item->>'id' AS prod_id,
-          SUM(COALESCE((item->>'quantity')::numeric, (item->>'qty')::numeric, 1)) AS total_sold
-        FROM pedidos_app_orders o,
-        jsonb_array_elements(o.cart_json) AS item
-        WHERE o.status != 'Cancelado'
-        GROUP BY item->>'id'
-      ) sales ON sales.prod_id = p.id::text
-      WHERE (p.status = 'Activo' OR p.status IS NULL)
-        AND (p.category IS NULL OR p.category = '' OR p.category IN (SELECT name FROM pedidos_app_categories WHERE status = 'Activa'))
-      ORDER BY p.sort_order ASC, p.created_at DESC, p.id DESC
-    `);
-    const { rows: categories } = await pool.query("SELECT * FROM pedidos_app_categories WHERE status = 'Activa' ORDER BY sort_order ASC, id ASC");
+    const [snapshot, scheduleStatus] = await Promise.all([
+      getCatalogSnapshot(pool),
+      getHorariosStatus(),
+    ]);
 
-    // Asumimos que settings es solo una fila
-    let settingsRow = { whatsapp_number: '', nequi_number: '', bancolombia_number: '' };
-    try {
-      const { rows: settings } = await pool.query('SELECT * FROM pedidos_app_settings LIMIT 1');
-      if (settings.length > 0) settingsRow = settings[0];
-    } catch (err) {
-      console.log('Settings table might not exist yet.');
-    }
-
-    // Anuncio y Banners
-    let announcementRow = null;
-    let promoCardRow = null;
-    let promoCardsRows = [];
-    let appBannersRows = [];
-    let appSplashAdRow = null;
-    try {
-      const { rows: announcements } = await pool.query(`
-        SELECT id, title, body, cta_label, cta_url, starts_at, ends_at,
-               display_frequency, campaign_type, popup_style, audience, priority, coupon_code,
-               views_count, clicks_count, is_active, updated_at, image_url IS NOT NULL AS has_image
-        FROM pedidos_app_announcements
-        WHERE is_active = TRUE
-          AND (starts_at IS NULL OR starts_at <= NOW())
-          AND (ends_at IS NULL OR ends_at >= NOW())
-          AND audience IN ('all', 'new', 'returning', 'app')
-        ORDER BY priority DESC, updated_at DESC, id DESC
-      `);
-      announcementRow = announcements.find(r => r.campaign_type === 'modal' && !(r.popup_style && r.popup_style.startsWith('app_banner'))) || null;
-      promoCardsRows = announcements.filter(r => r.campaign_type === 'promo_card');
-      promoCardRow = promoCardsRows[0] || null;
-      appBannersRows = announcements.filter(r => r.popup_style && r.popup_style.startsWith('app_banner'));
-      const splashAdRow = announcements.find(r => r.campaign_type === 'splash_ad' || (r.popup_style && r.popup_style.startsWith('app_splash')) || (r.campaign_type === 'modal' && r.id === 5)) || announcementRow || null;
-      appSplashAdRow = splashAdRow;
-    } catch (err) {
-      console.log('Announcement table might not exist yet.');
-    }
-
-    let appBannerInterval = 4;
-    if (appBannersRows.length > 0) {
-      const match = String(appBannersRows[0].popup_style || '').match(/interval_(\d+)/);
-      if (match) appBannerInterval = Math.max(2, Math.min(30, parseInt(match[1], 10)));
-    }
-
-    res.json({
-      status: 'ok',
-      products: products.map((product) => productForResponse(req, product)),
-      categories,
-      settings: settingsForResponse(req, settingsRow),
-      announcement: announcementForResponse(req, announcementRow),
-      appSplashAd: announcementForResponse(req, appSplashAdRow),
-      promoCard: announcementForResponse(req, promoCardRow),
-      promoCards: promoCardsRows.map(r => announcementForResponse(req, r)),
-      appBanners: appBannersRows.map(r => announcementForResponse(req, r)),
-      appBannerInterval
+    const rendered = buildRenderedInit({
+      req,
+      snapshot,
+      scheduleStatus,
+      productForResponse,
+      settingsForResponse,
+      announcementForResponse,
     });
+
+    res.set('ETag', rendered.etag);
+    res.set('Cache-Control', 'private, no-cache');
+
+    if (matchesIfNoneMatch(req.headers['if-none-match'], rendered.etag)) {
+      return res.status(304).end();
+    }
+
+    res.type('application/json; charset=utf-8');
+    return res.status(200).send(rendered.jsonBody);
   } catch (error) {
     console.error('Error fetching init data:', error);
     // Fallback a los datos de prueba si la tabla no existe (42P01)
@@ -7363,5 +7318,7 @@ if (!process.env.VERCEL && require.main === module) {
 
 app.normalizeOrderCart = normalizeOrderCart;
 app.CHEF_INGREDIENTS_CATALOG = CHEF_INGREDIENTS_CATALOG;
+app.invalidateInitCache = invalidateInitCache;
+app.getInitCacheStats = getInitCacheStats;
 
 module.exports = app;
