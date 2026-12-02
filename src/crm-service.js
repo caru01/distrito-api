@@ -138,19 +138,27 @@ function publicMessageContent(message = {}) {
   return base;
 }
 
-function buildCampaignTemplateComponents(configuration = {}, renderedValues = {}) {
+function buildCampaignTemplateComponents(configuration = {}, renderedValues = {}, templateComponents = []) {
   const allowedSources = new Set([
     'contact.name','contact.phone','contact.barrio','contact.orders_count','contact.total_spent',
   ]);
   const components = [];
+  const tplList = Array.isArray(templateComponents) ? templateComponents : [];
+  const tplHeader = tplList.find((c) => String(c?.type || '').toUpperCase() === 'HEADER') || null;
+  const tplBody = tplList.find((c) => String(c?.type || '').toUpperCase() === 'BODY') || null;
+  const tplCarousel = tplList.find((c) => String(c?.type || '').toUpperCase() === 'CAROUSEL') || null;
 
   // ── Header media (image / video / document) ──────────────────────────
-  const headerMedia = configuration.header_image || configuration.header_video || configuration.header_document;
+  const headerMedia = configuration.header_image || configuration.header_video || configuration.header_document
+    || (tplHeader && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(String(tplHeader.format || '').toUpperCase())
+      ? (tplHeader.example?.header_url?.[0] || tplHeader.example?.header_handle?.[0] || null)
+      : null);
   if (headerMedia) {
     const url = String(headerMedia).trim();
     if (url && /^https:\/\/.+/i.test(url)) {
-      const mediaType = configuration.header_image ? 'image'
-        : configuration.header_video ? 'video' : 'document';
+      const formatUpper = String(tplHeader?.format || '').toUpperCase();
+      const mediaType = configuration.header_image || formatUpper === 'IMAGE' ? 'image'
+        : configuration.header_video || formatUpper === 'VIDEO' ? 'video' : 'document';
       components.push({ type: 'header', parameters: [{ type: mediaType, [mediaType]: { link: url } }] });
     }
   } else if (Array.isArray(configuration.header) && configuration.header.length) {
@@ -163,8 +171,9 @@ function buildCampaignTemplateComponents(configuration = {}, renderedValues = {}
     components.push({ type: 'header', parameters });
   }
 
-  // ── Body (sin cambios respecto al original) ──────────────────────────
-  if (Array.isArray(configuration.body) && configuration.body.length) {
+  // ── Body (valida que la plantilla espere parámetros si se conoce su definición) ──
+  const bodyExpectsParams = !tplBody || /\{\{\d+\}\}/.test(String(tplBody.text || ''));
+  if (bodyExpectsParams && Array.isArray(configuration.body) && configuration.body.length) {
     const parameters = configuration.body.map((source) => {
       const normalized = String(source || '');
       if (!allowedSources.has(normalized)) throw crmError('WHATSAPP_TEMPLATE_INVALID', `Variable no permitida: ${normalized || '(vacía)'}.`, 400);
@@ -174,6 +183,54 @@ function buildCampaignTemplateComponents(configuration = {}, renderedValues = {}
       return { type: 'text', text: val.slice(0, 1024) };
     });
     components.push({ type: 'body', parameters });
+  }
+
+  // ── Carousel cards (requerido por Meta / YCloud para plantillas CAROUSEL) ──
+  const configCards = Array.isArray(configuration.carousel_cards) ? configuration.carousel_cards : [];
+  const tplCards = Array.isArray(tplCarousel?.cards) ? tplCarousel.cards : [];
+  const cardCount = Math.max(configCards.length, tplCards.length);
+  if (cardCount > 0) {
+    const builtCards = [];
+    for (let idx = 0; idx < cardCount; idx += 1) {
+      const cfgCard = configCards[idx] || {};
+      const tplCard = tplCards[idx] || {};
+      const tplCardComps = Array.isArray(tplCard.components) ? tplCard.components : [];
+      const cardHeader = tplCardComps.find((c) => String(c?.type || '').toUpperCase() === 'HEADER') || null;
+      const cardComponents = [];
+
+      const cardMediaUrl = cfgCard.header_image || cfgCard.header_video || cfgCard.header_url
+        || cardHeader?.example?.header_url?.[0]
+        || cardHeader?.example?.header_handle?.[0]
+        || null;
+      if (cardMediaUrl && /^https:\/\/.+/i.test(String(cardMediaUrl).trim())) {
+        const cardFormat = String(cardHeader?.format || '').toUpperCase();
+        const cardMediaType = (cfgCard.header_video || cardFormat === 'VIDEO') ? 'video' : 'image';
+        cardComponents.push({
+          type: 'header',
+          parameters: [{ type: cardMediaType, [cardMediaType]: { link: String(cardMediaUrl).trim() } }],
+        });
+      }
+
+      if (Array.isArray(cfgCard.body) && cfgCard.body.length) {
+        const cardBodyParams = cfgCard.body.map((source) => {
+          const normalized = String(source || '');
+          if (!allowedSources.has(normalized)) throw crmError('WHATSAPP_TEMPLATE_INVALID', `Variable no permitida: ${normalized || '(vacía)'}.`, 400);
+          let val = String(renderedValues[normalized] ?? '').trim();
+          if (!val && normalized === 'contact.name') val = 'amig@';
+          if (!val) val = '-';
+          return { type: 'text', text: val.slice(0, 1024) };
+        });
+        cardComponents.push({ type: 'body', parameters: cardBodyParams });
+      }
+
+      builtCards.push({
+        card_index: idx,
+        components: cardComponents,
+      });
+    }
+    if (builtCards.some((c) => c.components.length > 0)) {
+      components.push({ type: 'carousel', cards: builtCards });
+    }
   }
 
   return components;
@@ -1260,7 +1317,7 @@ function createCrmWorker({ pool, whatsappClient, instanceId = `crm-${process.pid
           contactId: recipient.contact_id,
           providerAccountId: whatsappClient.config.phoneNumberId || null,
         });
-        const components = buildCampaignTemplateComponents(recipient.variables || {}, recipient.rendered_variables || {});
+        const components = buildCampaignTemplateComponents(recipient.variables || {}, recipient.rendered_variables || {}, recipient.template_components || []);
         const tplBodyText = Array.isArray(recipient.template_components)
           ? (recipient.template_components.find((c) => String(c?.type || '').toUpperCase() === 'BODY')?.text || null)
           : null;
