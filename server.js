@@ -525,6 +525,12 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
     // Graceful fallback if table does not exist or query fails
   }
 
+  let chefCatalogMap = CHEF_INGREDIENTS_CATALOG;
+  if (rawCart.some((item) => isCustomBurgerItem(item))) {
+    const { loadActiveChefCatalogMap } = require('./modo_chef_api');
+    chefCatalogMap = await loadActiveChefCatalogMap(client, CHEF_INGREDIENTS_CATALOG);
+  }
+
   const cart = rawCart.map((item) => {
     const quantity = Number(item.quantity || item.qty || 1);
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
@@ -534,10 +540,14 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
     }
 
     if (isCustomBurgerItem(item)) {
-      // 🍔 Procesamiento y validación estricta del Modo Chef desde el servidor
+      // 🍔 Procesamiento y validación estricta del Modo Chef desde el servidor (catálogo dinámico BD)
       const additions = Array.isArray(item.adiciones) ? item.adiciones : (Array.isArray(item.modifiers) ? item.modifiers : []);
       let basePrice = 4500; // precio base por defecto (Pan Brioche Dorado)
       let baseName = 'Pan Brioche Dorado';
+      if (item.base_id && chefCatalogMap[String(item.base_id)]) {
+        basePrice = chefCatalogMap[String(item.base_id)].price;
+        baseName = chefCatalogMap[String(item.base_id)].name;
+      }
       let additionsTotal = 0;
       const validatedModifiers = [];
       const ingredientNames = [];
@@ -545,12 +555,12 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
       for (const rawAdd of additions) {
         const rawId = String(rawAdd.id || rawAdd.key || '').trim();
         const rawTitle = String(rawAdd.title || rawAdd.name || '').trim().toLowerCase();
-        const addQty = Math.max(1, Math.min(Number(rawAdd.quantity || rawAdd.qty || 1), 5));
+        const addQty = Math.max(1, Math.min(Number(rawAdd.quantity || rawAdd.qty || 1), 10));
 
-        // Buscar en catálogo de ingredientes por ID o coincidencia de nombre
-        let ing = CHEF_INGREDIENTS_CATALOG[rawId];
+        // Buscar en catálogo dinámico de ingredientes por ID o coincidencia de nombre
+        let ing = chefCatalogMap[rawId];
         if (!ing) {
-          ing = Object.values(CHEF_INGREDIENTS_CATALOG).find(
+          ing = Object.values(chefCatalogMap).find(
             (c) => c.name.toLowerCase() === rawTitle || rawTitle.includes(c.name.toLowerCase())
           );
         }
@@ -6364,6 +6374,11 @@ require('./stories_api')(app, {
   authenticateCustomerToken: customerAuth.authenticateCustomerToken,
   optionalCustomerAuth: customerAuth.optionalCustomerAuth,
   authenticateAdminToken: authenticateToken,
+});
+require('./modo_chef_api')(app, {
+  pool,
+  authenticateAdminToken: authenticateToken,
+  invalidateInitCache,
 });
 
 const deliveryOutbox = createOutboxDispatcher({

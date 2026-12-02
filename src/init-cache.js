@@ -106,7 +106,7 @@ async function getCatalogSnapshot(pool) {
   const genAtStart = snapshotGeneration;
   snapshotInflight = (async () => {
     try {
-      const [productsRes, categoriesRes, settingsRes, announcementsRes, salesMap] = await Promise.all([
+      const [productsRes, categoriesRes, settingsRes, announcementsRes, salesMap, chefCfgRes, chefItemsRes] = await Promise.all([
         pool.query(`
           SELECT p.id, p.title, p.description, p.price, p.category, p.status, p.is_active, p.is_featured,
                  p.stock, p.track_stock, p.low_stock_threshold, p.inventory_unit, p.barcode,
@@ -129,6 +129,13 @@ async function getCatalogSnapshot(pool) {
           ORDER BY priority DESC, updated_at DESC, id DESC
         `).catch(() => ({ rows: [] })),
         getSalesCountMap(pool),
+        pool.query('SELECT welcome_title, welcome_message, enable_burger, enable_hotdog, enable_salchipapa FROM pedidos_app_chef_config WHERE id = 1 LIMIT 1').catch(() => ({ rows: [] })),
+        pool.query(`
+          SELECT id, name, subtitle, group_id, price, max_qty, product_types, icon_key, image_url, sort_order
+          FROM pedidos_app_chef_items
+          WHERE is_active = TRUE
+          ORDER BY sort_order ASC, created_at ASC, name ASC
+        `).catch(() => ({ rows: [] })),
       ]);
 
       const products = productsRes.rows.map((p) => ({
@@ -146,6 +153,8 @@ async function getCatalogSnapshot(pool) {
         categories: categoriesRes.rows,
         settingsRow,
         announcements: announcementsRes.rows,
+        chefConfig: chefCfgRes.rows[0] || null,
+        chefItems: chefItemsRes.rows || [],
         fetchedAt: Date.now(),
       };
 
@@ -240,6 +249,8 @@ function buildRenderedInit({
     promoCards: promoCardsRows.map((r) => announcementForResponse(req, { ...r })),
     appBanners: appBannersRows.map((r) => announcementForResponse(req, { ...r })),
     appBannerInterval,
+    chefConfig: snapshot.chefConfig || null,
+    chefItems: snapshot.chefItems || [],
     scheduleStatus,
   };
 
