@@ -6350,13 +6350,20 @@ require('./print_agent_api')(app, {
   authenticateToken,
   requirePermission,
 });
-require('./customer_auth_api')(app, {
+const customerAuth = require('./customer_auth_api')(app, {
   pool,
   JWT_SECRET,
   transporter,
   whatsappClient,
   authenticateAdminToken: authenticateToken,
   requirePermission,
+});
+require('./stories_api')(app, {
+  pool,
+  JWT_SECRET,
+  authenticateCustomerToken: customerAuth.authenticateCustomerToken,
+  optionalCustomerAuth: customerAuth.optionalCustomerAuth,
+  authenticateAdminToken: authenticateToken,
 });
 
 const deliveryOutbox = createOutboxDispatcher({

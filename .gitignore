@@ -4,6 +4,7 @@ node_modules
 .env.test
 server.log
 uploads/
+storage/
 scratch/
 audit_*.js
 check_*.js
