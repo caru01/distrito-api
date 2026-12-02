@@ -10,6 +10,7 @@ process.on('unhandledRejection', (reason) => {
 
 const express = require('express');
 const cors = require('cors');
+const cookieParser = require('cookie-parser');
 const compression = require('compression');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -83,30 +84,23 @@ app.use((req, res, next) => {
   next();
 });
 
-// Restringir CORS a dominios conocidos
+// Restringir CORS estrictamente a dominios oficiales de DISTRIC HOUSE y previews explícitos
+const { isAllowedCorsOrigin } = require('./src/customer-auth-security');
 const configuredOrigins = (process.env.CORS_ORIGINS || '')
   .split(',')
   .map(origin => origin.trim())
   .filter(Boolean);
-const allowedOrigins = [
-  ...configuredOrigins,
-  /^https?:\/\/(?:[a-zA-Z0-9-]+\.)*distritobg\.app(?::\d+)?$/,
-  'https://distritobg.app',          // Web principal
-  'https://admin.distritobg.app',    // Panel admin
-  'https://delivery.distritobg.app', // PWA domiciliarios
-  'https://www.distritobg.app',      // Por si usan www
-  'https://distrito-web.vercel.app', // Vercel (fallback)
-  'https://distrito-admin.vercel.app',
-  /\.vercel\.app$/,                  // Previews de Vercel
-  /^https?:\/\/localhost/,           // Desarrollo local web y Capacitor Android
-];
+const previewOrigins = (process.env.CORS_PREVIEW_ORIGINS || '')
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean);
 app.use(cors({
   origin: (origin, callback) => {
-    // Permitir peticiones sin origin (Postman, Render health checks)
-    if (!origin) return callback(null, true);
-    const allowed = allowedOrigins.some(o =>
-      typeof o === 'string' ? o === origin : o.test(origin)
-    );
+    const allowed = isAllowedCorsOrigin(origin, {
+      isProd: process.env.NODE_ENV === 'production',
+      configuredOrigins,
+      previewOrigins,
+    });
     if (allowed) return callback(null, true);
     return callback(new Error(`CORS: Origen no permitido: ${origin}`));
   },
@@ -114,6 +108,7 @@ app.use(cors({
 }));
 app.use(helmet({ crossOriginResourcePolicy: false }));
 app.use(compression());
+app.use(cookieParser());
 app.use(express.json({
   limit: '25mb',
   verify: (req, res, buffer) => {
@@ -1280,7 +1275,65 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
 
     // Validación autoritativa y cálculo seguro de cupones / descuentos
     const rawCouponCode = String(req.body.coupon_code || customer.coupon_code || '').trim().toUpperCase();
-    const customerAccountId = req.body.customer_account_id || customer.account_id || customer.customer_account_id || null;
+    // NUNCA confiar en req.body.customer_account_id: resolver únicamente desde token/cookie verificado
+    let verifiedCustomerAccount = null;
+    {
+      const {
+        deriveCustomerJwtSecret,
+        extractCustomerTokenFromRequest,
+        verifyCustomerAccessToken,
+        validateCsrfForCookieAuth,
+      } = require('./src/customer-auth-security');
+      const { token: custToken, source: custSource } = extractCustomerTokenFromRequest(req);
+      if (custToken) {
+        if (custSource === 'cookie' && !validateCsrfForCookieAuth(req)) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({
+            status: 'error',
+            code: 'CSRF_INVALID',
+            error: 'Token CSRF inválido o ausente.',
+          });
+        }
+        try {
+          const custPayload = verifyCustomerAccessToken(custToken, deriveCustomerJwtSecret(JWT_SECRET));
+          const sessCheck = await client.query(
+            `SELECT a.id, a.status, s.status AS session_status, s.expires_at
+             FROM appmobile_customer_sessions s
+             JOIN appmobile_customer_accounts a ON a.id = s.customer_account_id
+             WHERE s.id = $1 AND s.customer_account_id = $2
+             LIMIT 1`,
+            [custPayload.sid, custPayload.id]
+          );
+          if (sessCheck.rows.length === 0 || sessCheck.rows[0].session_status !== 'active' || new Date(sessCheck.rows[0].expires_at) <= new Date()) {
+            await client.query('ROLLBACK');
+            return res.status(401).json({
+              status: 'error',
+              code: 'SESSION_EXPIRED',
+              error: 'Tu sesión expiró. Por favor renueva tu sesión para continuar.',
+            });
+          }
+          if (sessCheck.rows[0].status === 'Bloqueado') {
+            await client.query('ROLLBACK');
+            return res.status(403).json({
+              status: 'error',
+              code: 'ACCOUNT_BLOCKED',
+              error: 'Tu cuenta ha sido bloqueada. Contacta con soporte.',
+            });
+          }
+          verifiedCustomerAccount = sessCheck.rows[0];
+        } catch (tokenErr) {
+          await client.query('ROLLBACK');
+          const expired = tokenErr && tokenErr.name === 'TokenExpiredError';
+          return res.status(401).json({
+            status: 'error',
+            code: expired ? 'ACCESS_TOKEN_EXPIRED' : 'INVALID_TOKEN',
+            error: expired ? 'Tu sesión expiró. Renovando acceso...' : 'Sesión inválida. Inicia sesión nuevamente.',
+          });
+        }
+      }
+    }
+    const customerAccountId = verifiedCustomerAccount ? verifiedCustomerAccount.id : null;
+    const resolvedCustomerType = customerAccountId ? 'authenticated' : 'guest';
     const requestedDiscount = Math.max(0, Number(req.body.discount || customer.discount || 0));
     let validatedDiscount = 0;
     let appliedCoupon = null;
@@ -1298,13 +1351,13 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
 
         if (cpnRows.length > 0) {
           const cpn = cpnRows[0];
-          // Validar redención previa por este usuario (teléfono o ID de cuenta)
+          // Validar redención previa por este usuario (teléfono o ID de cuenta verificado)
           const redRes = await client.query(
             `SELECT COUNT(*)::int AS count 
              FROM appmobile_coupon_redemptions 
              WHERE (coupon_id = $1 OR UPPER(coupon_code) = $2)
-               AND (customer_phone = $3 OR ($4::text IS NOT NULL AND customer_account_id = $4::text))`,
-            [cpn.id, rawCouponCode, formattedPhone, customerAccountId ? String(customerAccountId) : null]
+               AND (customer_phone = $3 OR ($4::int IS NOT NULL AND customer_account_id = $4::int))`,
+            [cpn.id, rawCouponCode, formattedPhone, customerAccountId]
           );
           const usedCount = redRes.rows[0]?.count || 0;
           if (usedCount >= (cpn.max_uses_per_customer || 1)) {
@@ -1578,9 +1631,10 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
       `INSERT INTO pedidos_app_orders 
        (customer_name, customer_phone, address, barrio, delivery_type, payment_method, total, cart_json, source, notes, voucher_reference, created_at,
         delivery_fee, delivery_reference, change_required, delivery_latitude, delivery_longitude,
-        delivery_place_id, delivery_location_adjusted, delivery_apartment, delivery_tower, delivery_floor, status, crm_contact_id, discount, coupon_code)
+        delivery_place_id, delivery_location_adjusted, delivery_apartment, delivery_tower, delivery_floor, status, crm_contact_id, discount, coupon_code,
+        customer_account_id, customer_type)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, NOW()),
-         $15, $13, $14, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+         $15, $13, $14, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
        RETURNING id`,
       [
         customer.name,
@@ -1610,7 +1664,9 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
         finalStatus,
         resolvedCrmContactId,
         validatedDiscount,
-        appliedCoupon
+        appliedCoupon,
+        customerAccountId,
+        resolvedCustomerType
       ]
     );
 
@@ -1634,7 +1690,7 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
         `, [
           cpnId,
           appliedCoupon,
-          customerAccountId ? String(customerAccountId) : null,
+          customerAccountId,
           formattedPhone,
           rows[0].id,
           validatedDiscount
@@ -2048,8 +2104,21 @@ const authenticateToken = (req, res, next) => {
   jwt.verify(token, JWT_SECRET, async (err, user) => {
     if (err) return res.status(403).json({ error: 'Token inválido o expirado' });
 
-    // Validar en DB si la sesión está activa y actualizar último acceso
-    if (user.jti && dbUrl) {
+    // Aislamiento estricto: jamás aceptar tokens de clientes en rutas administrativas
+    if (
+      !user ||
+      user.role === 'customer' ||
+      user.type === 'customer_access' ||
+      user.aud === 'distrito-customer'
+    ) {
+      return res.status(403).json({ error: 'Token no autorizado para acceso administrativo' });
+    }
+
+    // Validar en DB si la sesión administrativa está activa y actualizar último acceso
+    if (dbUrl) {
+      if (!user.jti) {
+        return res.status(403).json({ error: 'Token administrativo sin identificador de sesión válido' });
+      }
       try {
         await expireInactiveSessions(pool, user.id);
         const { rows } = await pool.query(
@@ -2281,8 +2350,8 @@ app.post('/api/pedidos/admin/login', authLimiter, async (req, res) => {
     await pool.query("UPDATE pedidos_app_users SET failed_attempts = 0, blocked_until = NULL, last_access = NOW() WHERE id = $1", [user.id]);
 
     const jti = crypto.randomUUID();
-    const token = jwt.sign({ id: user.id, username: user.username, role: user.role_name || user.role, role_id: user.role_id, jti }, JWT_SECRET, { expiresIn: ACCESS_TOKEN_TTL });
-    const refreshToken = jwt.sign({ id: user.id, jti }, JWT_SECRET, { expiresIn: REFRESH_TOKEN_TTL });
+    const token = jwt.sign({ id: user.id, username: user.username, role: user.role_name || user.role, role_id: user.role_id, jti, type: 'admin_access' }, JWT_SECRET, { expiresIn: ACCESS_TOKEN_TTL, issuer: 'distrito-api', audience: 'distrito-admin' });
+    const refreshToken = jwt.sign({ id: user.id, jti, type: 'admin_refresh' }, JWT_SECRET, { expiresIn: REFRESH_TOKEN_TTL, issuer: 'distrito-api', audience: 'distrito-admin' });
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
     await pool.query(
@@ -3359,9 +3428,9 @@ app.put('/api/pedidos/admin/orders/:id/edit', authenticateToken, requirePermissi
     const settingsResult = await client.query('SELECT COALESCE(delivery_cost, 0)::integer AS delivery_cost FROM pedidos_app_settings WHERE id = 1');
     const deliveryFee = isDelivery ? Math.max(0, Number(settingsResult.rows[0]?.delivery_cost || 0)) : 0;
 
-    // Validación autoritativa y cálculo seguro de cupones / descuentos
+    // Validación autoritativa y cálculo seguro de cupones / descuentos (edición administrativa)
     const rawCouponCode = String(req.body.coupon_code || customer.coupon_code || '').trim().toUpperCase();
-    const customerAccountId = req.body.customer_account_id || customer.account_id || customer.customer_account_id || null;
+    const customerAccountId = currentOrder.customer_account_id || null;
     const requestedDiscount = Math.max(0, Number(req.body.discount || customer.discount || 0));
     let validatedDiscount = 0;
     let appliedCoupon = null;
@@ -3379,13 +3448,13 @@ app.put('/api/pedidos/admin/orders/:id/edit', authenticateToken, requirePermissi
 
         if (cpnRows.length > 0) {
           const cpn = cpnRows[0];
-          // Validar redención previa por este usuario (teléfono o ID de cuenta)
+          // Validar redención previa por este usuario (teléfono o ID de cuenta verificado)
           const redRes = await client.query(
             `SELECT COUNT(*)::int AS count 
              FROM appmobile_coupon_redemptions 
              WHERE (coupon_id = $1 OR UPPER(coupon_code) = $2)
-               AND (customer_phone = $3 OR ($4::text IS NOT NULL AND customer_account_id = $4::text))`,
-            [cpn.id, rawCouponCode, formattedPhone, customerAccountId ? String(customerAccountId) : null]
+               AND (customer_phone = $3 OR ($4::int IS NOT NULL AND customer_account_id = $4::int))`,
+            [cpn.id, rawCouponCode, formattedPhone, customerAccountId]
           );
           const usedCount = redRes.rows[0]?.count || 0;
           if (usedCount >= (cpn.max_uses_per_customer || 1)) {
@@ -4804,222 +4873,39 @@ app.post('/api/pedidos/admin/app-banners', authenticateToken, requirePermission(
 
 // ==========================================
 // CUPONES CONFIGURABLES Y REDENCIONES
+// (Nota: las rutas /api/pedidos/customer/addresses están consolidadas y protegidas en customer_auth_api.js)
 // ==========================================
 
-// ==========================================
-// DIRECCIONES GUARDADAS DEL CLIENTE (MÁXIMO 6: 1 PRINCIPAL + 5 ADICIONALES)
-// ==========================================
-app.get('/api/pedidos/customer/addresses', async (req, res) => {
-  try {
-    let phone = null;
-    let customerId = null;
-
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-      try {
-        const token = req.headers.authorization.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded && decoded.id) customerId = decoded.id;
-        if (decoded && decoded.phone) phone = decoded.phone;
-      } catch (_) {}
-    }
-
-    if (!phone && req.query.phone) {
-      phone = String(req.query.phone).replace(/\D/g, '');
-      if (phone.length === 10) phone = '57' + phone;
-    }
-
-    if (!phone && !customerId) {
-      return res.json({ status: 'ok', addresses: [] });
-    }
-
-    const { rows } = await pool.query(`
-      SELECT id, label, address, detail, barrio,
-             latitude::float AS latitude, longitude::float AS longitude,
-             is_default, created_at
-      FROM appmobile_customer_addresses
-      WHERE ($1::int IS NOT NULL AND customer_account_id = $1)
-         OR ($2::text IS NOT NULL AND phone = $2)
-      ORDER BY is_default DESC, id DESC
-      LIMIT 6
-    `, [customerId, phone]);
-
-    res.json({
-      status: 'ok',
-      addresses: rows.map(r => ({
-        id: String(r.id),
-        label: r.label || 'Casa',
-        address: r.address || '',
-        detail: r.detail || '',
-        barrio: r.barrio || 'Valledupar',
-        latitude: Number(r.latitude) || 10.4631,
-        longitude: Number(r.longitude) || -73.2532,
-        isDefault: Boolean(r.is_default),
-      }))
-    });
-  } catch (error) {
-    console.error('Error fetching customer addresses:', error);
-    sendInternalError(res, error);
-  }
-});
-
-app.post('/api/pedidos/customer/addresses', async (req, res) => {
-  try {
-    let phone = null;
-    let customerId = null;
-
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-      try {
-        const token = req.headers.authorization.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded && decoded.id) customerId = decoded.id;
-        if (decoded && decoded.phone) phone = decoded.phone;
-      } catch (_) {}
-    }
-
-    if (!phone && req.body.phone) {
-      phone = String(req.body.phone).replace(/\D/g, '');
-      if (phone.length === 10) phone = '57' + phone;
-    }
-
-    const { label, address, detail, barrio, latitude, longitude, isDefault } = req.body;
-    if (!address) {
-      return res.status(400).json({ status: 'error', error: 'La dirección es obligatoria.' });
-    }
-
-    // Comprobar límite de hasta 6 direcciones en total (1 principal + 5 adicionales)
-    const countRes = await pool.query(`
-      SELECT COUNT(*)::int AS total
-      FROM appmobile_customer_addresses
-      WHERE ($1::int IS NOT NULL AND customer_account_id = $1)
-         OR ($2::text IS NOT NULL AND phone = $2)
-    `, [customerId, phone]);
-
-    const totalCurrent = countRes.rows[0]?.total || 0;
-    if (totalCurrent >= 6) {
-      return res.status(400).json({
-        status: 'error',
-        error: 'Has alcanzado el límite máximo de 6 direcciones (1 principal + 5 adicionales).'
-      });
-    }
-
-    if (isDefault) {
-      await pool.query(`
-        UPDATE appmobile_customer_addresses
-        SET is_default = false
-        WHERE ($1::int IS NOT NULL AND customer_account_id = $1)
-           OR ($2::text IS NOT NULL AND phone = $2)
-      `, [customerId, phone]);
-    }
-
-    const { rows } = await pool.query(`
-      INSERT INTO appmobile_customer_addresses
-        (customer_account_id, phone, label, address, detail, barrio, latitude, longitude, is_default)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-      RETURNING *
-    `, [
-      customerId,
-      phone,
-      String(label || 'Casa').trim(),
-      String(address).trim(),
-      String(detail || '').trim(),
-      String(barrio || 'Valledupar').trim(),
-      Number(latitude) || 10.4631,
-      Number(longitude) || -73.2532,
-      Boolean(isDefault) || totalCurrent === 0
-    ]);
-
-    res.status(201).json({
-      status: 'ok',
-      address: {
-        id: String(rows[0].id),
-        label: rows[0].label,
-        address: rows[0].address,
-        detail: rows[0].detail,
-        barrio: rows[0].barrio,
-        latitude: Number(rows[0].latitude),
-        longitude: Number(rows[0].longitude),
-        isDefault: Boolean(rows[0].is_default)
-      }
-    });
-  } catch (error) {
-    console.error('Error adding customer address:', error);
-    sendInternalError(res, error);
-  }
-});
-
-app.put('/api/pedidos/customer/addresses/:id', async (req, res) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    const { isDefault, label, address, detail, barrio, latitude, longitude } = req.body;
-    let phone = null;
-    let customerId = null;
-
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-      try {
-        const token = req.headers.authorization.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded && decoded.id) customerId = decoded.id;
-        if (decoded && decoded.phone) phone = decoded.phone;
-      } catch (_) {}
-    }
-
-    if (isDefault) {
-      await pool.query(`
-        UPDATE appmobile_customer_addresses
-        SET is_default = false
-        WHERE ($1::int IS NOT NULL AND customer_account_id = $1)
-           OR ($2::text IS NOT NULL AND phone = $2)
-      `, [customerId, phone]);
-    }
-
-    const { rows } = await pool.query(`
-      UPDATE appmobile_customer_addresses
-      SET 
-        label = COALESCE($1, label),
-        address = COALESCE($2, address),
-        detail = COALESCE($3, detail),
-        barrio = COALESCE($4, barrio),
-        latitude = COALESCE($5, latitude),
-        longitude = COALESCE($6, longitude),
-        is_default = COALESCE($7, is_default),
-        updated_at = NOW()
-      WHERE id = $8
-      RETURNING *
-    `, [
-      label, address, detail, barrio,
-      latitude ? Number(latitude) : null,
-      longitude ? Number(longitude) : null,
-      isDefault !== undefined ? Boolean(isDefault) : null,
-      id
-    ]);
-
-    if (rows.length === 0) {
-      return res.status(404).json({ status: 'error', error: 'Dirección no encontrada.' });
-    }
-    res.json({ status: 'ok', address: rows[0] });
-  } catch (error) {
-    console.error('Error updating customer address:', error);
-    sendInternalError(res, error);
-  }
-});
-
-app.delete('/api/pedidos/customer/addresses/:id', async (req, res) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    await pool.query('DELETE FROM appmobile_customer_addresses WHERE id = $1', [id]);
-    res.json({ status: 'ok', message: 'Dirección eliminada correctamente.' });
-  } catch (error) {
-    console.error('Error deleting customer address:', error);
-    sendInternalError(res, error);
-  }
-});
-
-// Consulta pública / cliente móvil de cupones disponibles (excluye ya redimidos)
+// Consulta de cupones disponibles (si hay cliente autenticado, filtra sus redenciones; nunca acepta phone/accountId arbitrarios de terceros)
 app.get('/api/pedidos/customer/coupons', async (req, res) => {
   try {
-    let phone = String(req.query.phone || '').replace(/\D/g, '');
-    if (phone.length === 10) phone = '57' + phone;
-    const accountId = req.query.accountId || req.query.account_id || null;
+    let verifiedAccountId = null;
+    let verifiedPhone = null;
+    try {
+      const {
+        deriveCustomerJwtSecret,
+        extractCustomerTokenFromRequest,
+        verifyCustomerAccessToken,
+      } = require('./src/customer-auth-security');
+      const { token } = extractCustomerTokenFromRequest(req);
+      if (token) {
+        const payload = verifyCustomerAccessToken(token, deriveCustomerJwtSecret(JWT_SECRET));
+        const sessCheck = await pool.query(
+          `SELECT a.id, a.phone, a.phone_verified
+           FROM appmobile_customer_sessions s
+           JOIN appmobile_customer_accounts a ON a.id = s.customer_account_id
+           WHERE s.id = $1 AND s.customer_account_id = $2 AND s.status = 'active' AND s.expires_at > NOW() AND a.status <> 'Bloqueado'
+           LIMIT 1`,
+          [payload.sid, payload.id]
+        );
+        if (sessCheck.rows.length > 0) {
+          verifiedAccountId = sessCheck.rows[0].id;
+          if (sessCheck.rows[0].phone_verified && sessCheck.rows[0].phone) {
+            verifiedPhone = sessCheck.rows[0].phone;
+          }
+        }
+      }
+    } catch (_) {}
 
     const { rows: coupons } = await pool.query(`
       SELECT 
@@ -5032,15 +4918,14 @@ app.get('/api/pedidos/customer/coupons', async (req, res) => {
         SELECT coupon_id, COUNT(*)::int AS times_used
         FROM appmobile_coupon_redemptions
         WHERE ($1::text IS NOT NULL AND customer_phone = $1)
-           OR ($2::text IS NOT NULL AND customer_account_id = $2)
+           OR ($2::int IS NOT NULL AND customer_account_id = $2)
         GROUP BY coupon_id
       ) r ON r.coupon_id = c.id
       WHERE c.is_active = true 
         AND (c.expires_at IS NULL OR c.expires_at > NOW())
       ORDER BY c.id ASC
-    `, [phone || null, accountId ? String(accountId) : null]);
+    `, [verifiedPhone, verifiedAccountId]);
 
-    // Filtrar los que ya alcanzaron el límite de uso del cliente
     const availableCoupons = coupons.filter(c => c.times_used < (c.max_uses_per_customer || 1));
 
     res.json({
@@ -6515,6 +6400,8 @@ require('./customer_auth_api')(app, {
   JWT_SECRET,
   transporter,
   whatsappClient,
+  authenticateAdminToken: authenticateToken,
+  requirePermission,
 });
 
 const deliveryOutbox = createOutboxDispatcher({
