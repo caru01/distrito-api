@@ -302,14 +302,14 @@ describe('Auditoría y Seguridad Integral — Autenticación Centralizada de Cli
     assert.equal(delOther.status, 404);
   });
 
-  it('C4 & A1: OTP obligatorio para cambiar teléfono, sin debugCode en respuesta y bloqueo de duplicados', async () => {
-    // Cambiar teléfono sin OTP -> rechazado
-    const noOtp = await request(app)
+  it('C4 & A1: Validación de teléfono sin OTP por defecto, OTP explícito sin debugCode y bloqueo de duplicados', async () => {
+    // Si verify_phone=true se solicita explícitamente sin token -> rechazado con PHONE_OTP_REQUIRED
+    const noOtpExplicit = await request(app)
       .put('/api/pedidos/customer/profile')
       .set('Authorization', `Bearer ${googleAccessToken}`)
-      .send({ phone: phoneB });
-    assert.equal(noOtp.status, 400);
-    assert.equal(noOtp.body.code, 'PHONE_OTP_REQUIRED');
+      .send({ phone: phoneB, verify_phone: true });
+    assert.equal(noOtpExplicit.status, 400);
+    assert.equal(noOtpExplicit.body.code, 'PHONE_OTP_REQUIRED');
 
     // Solicitar OTP para phoneB -> NO debe incluir debugCode
     const sendRes = await request(app)
@@ -459,36 +459,46 @@ describe('Auditoría y Seguridad Integral — Autenticación Centralizada de Cli
     assert.equal(googleAfterUnblock.status, 200);
   });
 
-  it('Perfil: cambio de nombre y dirección sin OTP funciona incluso si phone_verified=false; cambio de teléfono exige OTP y rechaza duplicado', async () => {
-    // Cliente A fue creado con phone_verified=false (sin OTP previo)
-    const updNameAddr = await request(app)
+  it('Perfil y Login: guardado directo de celular sin OTP, bloqueo de duplicados y mensajes diferenciados en Login', async () => {
+    // 1. Login con celular NO registrado -> 401 ACCOUNT_NOT_FOUND + not_registered: true
+    const unregisteredLogin = await request(app)
+      .post('/api/pedidos/customer/login')
+      .send({ phone: '3999999999', password: 'AnyPassword123!' });
+    assert.equal(unregisteredLogin.status, 401);
+    assert.equal(unregisteredLogin.body.code, 'ACCOUNT_NOT_FOUND');
+    assert.equal(unregisteredLogin.body.not_registered, true);
+
+    // 2. Login con celular registrado pero contraseña incorrecta -> 401 WRONG_PASSWORD
+    const wrongPassLogin = await request(app)
+      .post('/api/pedidos/customer/login')
+      .send({ phone: phoneA, password: 'WrongPassword999!' });
+    assert.equal(wrongPassLogin.status, 401);
+    assert.equal(wrongPassLogin.body.code, 'WRONG_PASSWORD');
+    assert.match(wrongPassLogin.body.error, /incorrecta/i);
+
+    // 3. Cliente A actualiza nombre, dirección y un celular libre directamente sin OTP -> 200 y phone_verified = false
+    const newPhone = `302${uniqueSuffix}9`;
+    const updDirect = await request(app)
       .put('/api/pedidos/customer/profile')
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         name: 'Cliente A Nombre Nuevo',
-        phone: phoneA, // mismo teléfono normalizado, no cambió
+        phone: newPhone,
         default_address: 'Carrera 9 # 15-40',
         default_barrio: 'Novalito',
       });
-    assert.equal(updNameAddr.status, 200);
-    assert.equal(updNameAddr.body.customer.name, 'Cliente A Nombre Nuevo');
-    assert.equal(updNameAddr.body.customer.address, 'Carrera 9 # 15-40');
+    assert.equal(updDirect.status, 200);
+    assert.equal(updDirect.body.customer.name, 'Cliente A Nombre Nuevo');
+    assert.equal(updDirect.body.customer.address, 'Carrera 9 # 15-40');
+    assert.equal(updDirect.body.customer.phone_verified, false);
 
-    // Cambiar a un teléfono distinto sin OTP -> debe rechazarse con 400 PHONE_OTP_REQUIRED
-    const newPhone = `302${uniqueSuffix}9`;
-    const changeNoOtp = await request(app)
+    // 4. Intentar guardar un teléfono que ya pertenece a otro cliente (phoneB pertenece a usuario Google) -> 409 PHONE_ALREADY_IN_USE
+    const dupPhoneDirect = await request(app)
       .put('/api/pedidos/customer/profile')
       .set('Authorization', `Bearer ${tokenA}`)
-      .send({ phone: newPhone });
-    assert.equal(changeNoOtp.status, 400);
-    assert.equal(changeNoOtp.body.code, 'PHONE_OTP_REQUIRED');
-
-    // Intentar enviar OTP para un teléfono ya usado por otro cliente (phoneB pertenece a usuario Google) -> 409
-    const dupPhoneOtp = await request(app)
-      .post('/api/pedidos/customer/send-phone-code')
-      .set('Authorization', `Bearer ${tokenA}`)
-      .send({ phone: phoneB, purpose: 'change_phone' });
-    assert.equal(dupPhoneOtp.status, 409);
+      .send({ phone: phoneB });
+    assert.equal(dupPhoneDirect.status, 409);
+    assert.equal(dupPhoneDirect.body.code, 'PHONE_ALREADY_IN_USE');
   });
 
   it('CORS: autoriza dominios oficiales, localhost solo en dev, rechaza *.vercel.app externo en prod y acepta previews explícitos', () => {

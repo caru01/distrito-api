@@ -65,6 +65,7 @@ module.exports = function configureCustomerAuth(
     requirePermission,
     verifyGoogleTokenOverride,
     onOtpGenerated,
+    requirePhoneOtp = process.env.REQUIRE_PHONE_OTP === 'true',
   }
 ) {
   if (!pool || !JWT_SECRET) {
@@ -579,10 +580,14 @@ module.exports = function configureCustomerAuth(
       );
 
       if (rows.length === 0) {
+        const isEmailInput = identifier.includes('@');
         return res.status(401).json({
           status: 'error',
-          code: 'INVALID_CREDENTIALS',
-          error: 'Credenciales inválidas. Verifica tu correo o teléfono y contraseña.',
+          code: 'ACCOUNT_NOT_FOUND',
+          not_registered: true,
+          error: isEmailInput
+            ? 'Este correo electrónico no está registrado en Distric House. Crea tu cuenta para continuar.'
+            : 'Este número de celular no está registrado en Distric House. Crea tu cuenta para continuar.',
         });
       }
 
@@ -621,8 +626,8 @@ module.exports = function configureCustomerAuth(
         );
         return res.status(401).json({
           status: 'error',
-          code: 'INVALID_CREDENTIALS',
-          error: 'Credenciales inválidas. Verifica tu correo o teléfono y contraseña.',
+          code: 'WRONG_PASSWORD',
+          error: 'La contraseña ingresada es incorrecta. Verifica e intenta nuevamente.',
         });
       }
 
@@ -1251,38 +1256,15 @@ module.exports = function configureCustomerAuth(
         const currentNormalized = normalizePhone(current.phone || '');
         const phoneChanged = formattedPhone !== currentNormalized;
         const explicitVerifyRequested = verify_phone === true;
+        const cleanDigits10 = formattedPhone.slice(-10);
 
-        // Exigir OTP únicamente si el teléfono cambió (incluyendo alta inicial desde Google) o se pidió verificarlo
         if (phoneChanged || explicitVerifyRequested) {
-          if (!phone_verification_token) {
+          if (cleanDigits10.length < 10) {
             await client.query('ROLLBACK');
-            return res.status(400).json({
-              status: 'error',
-              code: 'PHONE_OTP_REQUIRED',
-              error: 'Debes verificar tu número de teléfono con un código OTP antes de guardarlo.',
-            });
+            return res.status(400).json({ status: 'error', error: 'Ingresa un número de celular válido de 10 dígitos' });
           }
 
-          const tokenHash = hashSecret(String(phone_verification_token), CUSTOMER_JWT_SECRET);
-          const cleanDigits10 = formattedPhone.slice(-10);
-          const vRes = await client.query(
-            `SELECT id FROM appmobile_phone_verifications
-             WHERE verification_token_hash = $1 AND verified = TRUE AND expires_at > NOW()
-               AND (phone = $2 OR phone = $3)
-               AND (customer_account_id IS NULL OR customer_account_id = $4)
-             LIMIT 1`,
-            [tokenHash, cleanDigits10, formattedPhone, req.customer.id]
-          );
-          if (vRes.rows.length === 0) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({
-              status: 'error',
-              code: 'INVALID_PHONE_VERIFICATION',
-              error: 'El código de verificación del teléfono es inválido o expiró.',
-            });
-          }
-
-          // Garantizar que el número no pertenezca a otra cuenta
+          // Garantizar siempre que el número no pertenezca a otra cuenta
           const ownerCheck = await client.query(
             `SELECT id FROM appmobile_customer_accounts
              WHERE id <> $1
@@ -1295,13 +1277,47 @@ module.exports = function configureCustomerAuth(
             return res.status(409).json({
               status: 'error',
               code: 'PHONE_ALREADY_IN_USE',
-              error: 'Este número de teléfono ya está asociado a otra cuenta.',
+              error: 'Este número de celular ya está asociado a otra cuenta.',
             });
           }
 
-          await client.query('UPDATE appmobile_phone_verifications SET verification_token_hash = NULL WHERE id = $1', [vRes.rows[0].id]);
-          nextPhone = formattedPhone;
-          nextPhoneVerified = true;
+          const mustValidateOtp = Boolean(phone_verification_token) || explicitVerifyRequested || requirePhoneOtp;
+          if (mustValidateOtp) {
+            if (!phone_verification_token) {
+              await client.query('ROLLBACK');
+              return res.status(400).json({
+                status: 'error',
+                code: 'PHONE_OTP_REQUIRED',
+                error: 'Debes verificar tu número de teléfono con un código OTP antes de guardarlo.',
+              });
+            }
+
+            const tokenHash = hashSecret(String(phone_verification_token), CUSTOMER_JWT_SECRET);
+            const vRes = await client.query(
+              `SELECT id FROM appmobile_phone_verifications
+               WHERE verification_token_hash = $1 AND verified = TRUE AND expires_at > NOW()
+                 AND (phone = $2 OR phone = $3)
+                 AND (customer_account_id IS NULL OR customer_account_id = $4)
+               LIMIT 1`,
+              [tokenHash, cleanDigits10, formattedPhone, req.customer.id]
+            );
+            if (vRes.rows.length === 0) {
+              await client.query('ROLLBACK');
+              return res.status(400).json({
+                status: 'error',
+                code: 'INVALID_PHONE_VERIFICATION',
+                error: 'El código de verificación del teléfono es inválido o expiró.',
+              });
+            }
+
+            await client.query('UPDATE appmobile_phone_verifications SET verification_token_hash = NULL WHERE id = $1', [vRes.rows[0].id]);
+            nextPhone = formattedPhone;
+            nextPhoneVerified = true;
+          } else {
+            // Guardado directo sin OTP cuando REQUIRE_PHONE_OTP está desactivado
+            nextPhone = formattedPhone;
+            nextPhoneVerified = false;
+          }
         }
       }
 
