@@ -1250,9 +1250,40 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
         validateCsrfForCookieAuth,
       } = require('./src/customer-auth-security');
       const { token: custToken, source: custSource } = extractCustomerTokenFromRequest(req);
-      if (custToken) {
+      let isAdminOperatorToken = false;
+      if (custToken && custSource === 'bearer') {
+        if (process.env.ADMIN_TOKEN && custToken === process.env.ADMIN_TOKEN) {
+          isAdminOperatorToken = true;
+        } else {
+          try {
+            const adminPayload = jwt.verify(custToken, JWT_SECRET);
+            if (adminPayload && adminPayload.role && adminPayload.role !== 'customer' && adminPayload.type !== 'customer_access') {
+              isAdminOperatorToken = true;
+            }
+          } catch (adminErr) {
+            const unverified = jwt.decode(custToken);
+            if (
+              unverified &&
+              typeof unverified === 'object' &&
+              unverified.role &&
+              unverified.role !== 'customer' &&
+              unverified.type !== 'customer_access' &&
+              unverified.aud !== 'distrito-customer'
+            ) {
+              const adminExpired = adminErr && adminErr.name === 'TokenExpiredError';
+              return res.status(401).json({
+                status: 'error',
+                code: adminExpired ? 'SESSION_EXPIRED' : 'INVALID_ADMIN_TOKEN',
+                error: adminExpired
+                  ? 'Tu sesión administrativa expiró. Inicia sesión nuevamente en el panel.'
+                  : 'Sesión administrativa inválida. Inicia sesión nuevamente.',
+              });
+            }
+          }
+        }
+      }
+      if (custToken && !isAdminOperatorToken) {
         if (custSource === 'cookie' && !validateCsrfForCookieAuth(req)) {
-          await client.query('ROLLBACK');
           return res.status(403).json({
             status: 'error',
             code: 'CSRF_INVALID',
@@ -1270,7 +1301,6 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
             [custPayload.sid, custPayload.id]
           );
           if (sessCheck.rows.length === 0 || sessCheck.rows[0].session_status !== 'active' || new Date(sessCheck.rows[0].expires_at) <= new Date()) {
-            await client.query('ROLLBACK');
             return res.status(401).json({
               status: 'error',
               code: 'SESSION_EXPIRED',
@@ -1278,7 +1308,6 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
             });
           }
           if (sessCheck.rows[0].status === 'Bloqueado') {
-            await client.query('ROLLBACK');
             return res.status(403).json({
               status: 'error',
               code: 'ACCOUNT_BLOCKED',
@@ -1287,7 +1316,6 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
           }
           verifiedCustomerAccount = sessCheck.rows[0];
         } catch (tokenErr) {
-          await client.query('ROLLBACK');
           const expired = tokenErr && tokenErr.name === 'TokenExpiredError';
           return res.status(401).json({
             status: 'error',
