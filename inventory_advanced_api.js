@@ -597,8 +597,8 @@ module.exports = function(app, { pool, authenticateToken }) {
         amount: 270000,
         frequency: 'MENSUAL',
         active: true,
-        expense_category: '',
-        expense_keywords: ['aceite']
+        expense_category: 'Aceite de Fritura',
+        expense_keywords: ['aceite', 'pimpina', 'pinpina']
       },
       {
         id: 'var_ripio',
@@ -667,8 +667,8 @@ module.exports = function(app, { pool, authenticateToken }) {
         amount: 100000,
         frequency: 'MENSUAL',
         active: true,
-        expense_category: '',
-        expense_keywords: ['pipeta', 'cilindro', 'gas propano']
+        expense_category: 'Gas Propano / Pipeta',
+        expense_keywords: ['gas', 'pipeta', 'cilindro', 'gas propano', 'bombona']
       },
       {
         id: 'fix_servicios',
@@ -691,7 +691,7 @@ module.exports = function(app, { pool, authenticateToken }) {
     'mega salchicha', 'salchicha americana', 'tocineta',
     'papa francesa', 'papas a la francesa', 'papas fristers', 'papas fritters',
     'pan de hamburguesa', 'pan de perro', 'pan perro', 'panes',
-    'postobon', 'bowl empaque', 'bolsa papel kraft'
+    'postobon', 'gaseosa', 'coca cola', 'bowl empaque', 'bolsa papel kraft'
   ];
 
   function sanitizeBudgetConfig(raw) {
@@ -1121,14 +1121,29 @@ module.exports = function(app, { pool, authenticateToken }) {
       const controlledDuplicateWarnings = [];
       let unmatchedWeekExpenses = 0;
 
+      const SHORT_WORD_KEYWORDS = new Set(['gas', 'luz', 'ads']);
+      function textMatchesKeyword(targetText, rawKw) {
+        const kw = String(rawKw || '').trim().toLowerCase();
+        if (!kw || !targetText) return false;
+        if (SHORT_WORD_KEYWORDS.has(kw)) {
+          const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const rx = new RegExp(`(^|[^a-záéíóúüñ0-9])${escaped}($|[^a-záéíóúüñ0-9])`, 'i');
+          return rx.test(targetText);
+        }
+        return targetText.includes(kw);
+      }
+
       function matchExpenseLine(categoryStr, descStr, amountVal, expDate) {
         const isInWeek = expDate >= weekStart && expDate <= weekEnd;
         const isInFortnight = expDate >= fortnightStart && expDate <= fortnightEnd;
         const isInMonth = expDate >= monthStart && expDate <= monthEnd;
         const isToday = expDate === targetDate;
 
-        const text = `${categoryStr || ''} ${descStr || ''}`.toLowerCase();
-        const isControlledDuplicate = CONTROLLED_RECIPE_KEYWORDS.some((kw) => text.includes(kw));
+        const catLower = String(categoryStr || '').trim().toLowerCase();
+        const descLower = String(descStr || '').trim().toLowerCase();
+        const combinedText = `${catLower} ${descLower}`.trim();
+
+        const isControlledDuplicate = CONTROLLED_RECIPE_KEYWORDS.some((kw) => combinedText.includes(kw));
         if (isControlledDuplicate) {
           if (isInWeek) {
             controlledDuplicateWarnings.push({
@@ -1140,14 +1155,34 @@ module.exports = function(app, { pool, authenticateToken }) {
           return;
         }
 
-        // Match por categoría exacta primero o por palabras clave del rubro
+        // 1. Prioridad máxima: descripción específica del gasto / ítem (evita errores si no cambiaron el selector de categoría)
         let matched = computedItems.find(
-          (ci) => ci.active && ci.expense_category && String(categoryStr || '').toLowerCase() === ci.expense_category.toLowerCase()
+          (ci) => ci.active && Array.isArray(ci.expense_keywords) && ci.expense_keywords.some((kw) => textMatchesKeyword(descLower, kw))
         );
+
+        // Respaldo automático para Aceite y Gas si fueron creados con la semilla inicial antes de agregar 'gas'/'pimpina'
+        if (!matched) {
+          if (descLower.includes('aceite') || descLower.includes('pimpina') || descLower.includes('pinpina')) {
+            matched = computedItems.find((ci) => ci.active && (ci.id === 'var_aceite' || ci.name.toLowerCase().includes('aceite')));
+          } else if (textMatchesKeyword(descLower, 'gas') || descLower.includes('pipeta') || descLower.includes('cilindro')) {
+            matched = computedItems.find((ci) => ci.active && (ci.id === 'fix_gas' || ci.name.toLowerCase().includes('gas')));
+          }
+        }
+
+        // 2. Categoría exacta asignada al rubro
         if (!matched) {
           matched = computedItems.find(
-            (ci) => ci.active && Array.isArray(ci.expense_keywords) && ci.expense_keywords.some((kw) => kw && text.includes(kw))
+            (ci) => ci.active && ci.expense_category && catLower === ci.expense_category.toLowerCase()
           );
+        }
+
+        // 3. Categoría por palabra clave (ignorando el texto compuesto "Servicios Públicos (Energía/Gas/Agua)" salvo para Servicios)
+        if (!matched && !catLower.startsWith('servicios públicos (')) {
+          matched = computedItems.find(
+            (ci) => ci.active && Array.isArray(ci.expense_keywords) && ci.expense_keywords.some((kw) => textMatchesKeyword(catLower, kw))
+          );
+        } else if (!matched && catLower.startsWith('servicios públicos (')) {
+          matched = computedItems.find((ci) => ci.active && ci.id === 'fix_servicios');
         }
 
         if (matched) {
