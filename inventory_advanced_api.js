@@ -550,11 +550,653 @@ module.exports = function(app, { pool, authenticateToken }) {
       await pool.query(`
         UPDATE pedidos_app_production_plans
         SET plan_data = '{}'::jsonb, updated_at = NOW()
-        WHERE id = 1 OR is_active = TRUE
+        WHERE id = 1
       `);
       res.json({ status: 'ok', message: 'Plan de producción reiniciado', plan: {} });
     } catch (error) {
       return sendInternalError(res, error, 'No fue posible reiniciar el plan de producción.', { component: 'inventory-advanced-api' });
+    }
+  });
+
+  // ==========================================
+  // PRESUPUESTO OPERATIVO EDITABLE & SOBRES DIARIOS / SEMANALES
+  // (Sin descontar inventario por proyecciones ni duplicar compras de receta)
+  // ==========================================
+
+  const DEFAULT_FINANCIAL_BUDGET = {
+    horizon: 'SEMANAL', // 'SEMANAL' | 'DIARIO'
+    use_schedule_days: true,
+    custom_operating_days_per_week: 5,
+    weeks_per_month: 4,
+    deduct_registered_expenses: true,
+    items: [
+      {
+        id: 'var_salsas',
+        group: 'VARIABLE_COCINA',
+        name: 'Salsas (Mayonesa, Crema Leña, Salsa Piña, Mostaza)',
+        amount: 145000,
+        frequency: 'SEMANAL',
+        active: true,
+        expense_category: '',
+        expense_keywords: ['mayonesa', 'crema leña', 'salsa', 'mostaza', 'piña bolson', 'zafran', 'hellmann']
+      },
+      {
+        id: 'var_verduras',
+        group: 'VARIABLE_COCINA',
+        name: 'Verduras Frescas (Lechuga diaria, Cebolla, Pepinillo, Piña)',
+        amount: 135000,
+        frequency: 'SEMANAL',
+        active: true,
+        expense_category: '',
+        expense_keywords: ['lechuga', 'verdura', 'cebolla', 'tomate', 'pepinillo', 'hojita', 'ojita']
+      },
+      {
+        id: 'var_aceite',
+        group: 'VARIABLE_COCINA',
+        name: 'Aceite de Fritura',
+        amount: 270000,
+        frequency: 'MENSUAL',
+        active: true,
+        expense_category: '',
+        expense_keywords: ['aceite']
+      },
+      {
+        id: 'var_ripio',
+        group: 'VARIABLE_COCINA',
+        name: 'Papa Ripio',
+        amount: 14000,
+        frequency: 'SEMANAL',
+        active: true,
+        expense_category: '',
+        expense_keywords: ['ripio']
+      },
+      {
+        id: 'var_desechables_extra',
+        group: 'VARIABLE_COCINA',
+        name: 'Insumos Menores Cocina (Servilletas, Guantes, Gorros)',
+        amount: 16500,
+        frequency: 'SEMANAL',
+        active: true,
+        expense_category: '',
+        expense_keywords: ['servilleta', 'gorro', 'guante', 'papel pelicula', 'encendedor']
+      },
+      {
+        id: 'fix_cocinero',
+        group: 'FIJO_OPERATIVO',
+        name: 'Salario Cocinero',
+        amount: 750000,
+        frequency: 'QUINCENAL',
+        active: true,
+        expense_category: 'Nómina',
+        expense_keywords: ['cocinero', 'nomina', 'nómina', 'salario']
+      },
+      {
+        id: 'fix_publicidad',
+        group: 'FIJO_OPERATIVO',
+        name: 'Publicidad (Meta / TikTok Ads)',
+        amount: 100000,
+        frequency: 'SEMANAL',
+        active: true,
+        expense_category: 'Publicidad / Marketing',
+        expense_keywords: ['publicidad', 'facebk', 'facebook', 'tiktok', 'ads', 'meta']
+      },
+      {
+        id: 'fix_arriendo',
+        group: 'FIJO_OPERATIVO',
+        name: 'Arriendo Local',
+        amount: 50000,
+        frequency: 'SEMANAL',
+        active: true,
+        expense_category: 'Arriendo',
+        expense_keywords: ['arriendo', 'alquiler']
+      },
+      {
+        id: 'fix_aseo',
+        group: 'FIJO_OPERATIVO',
+        name: 'Productos de Aseo y Limpieza',
+        amount: 27000,
+        frequency: 'SEMANAL',
+        active: true,
+        expense_category: 'Aseo y Limpieza',
+        expense_keywords: ['aseo', 'detergente', 'blanqueador', 'jabon', 'jabón', 'lava platos', 'quita grasa', 'limpieza', 'vinagre']
+      },
+      {
+        id: 'fix_gas',
+        group: 'FIJO_OPERATIVO',
+        name: 'Gas Propano / Pipeta',
+        amount: 100000,
+        frequency: 'MENSUAL',
+        active: true,
+        expense_category: '',
+        expense_keywords: ['pipeta', 'cilindro', 'gas propano']
+      },
+      {
+        id: 'fix_servicios',
+        group: 'FIJO_OPERATIVO',
+        name: 'Servicios Públicos (Luz, Agua, Internet)',
+        amount: 0,
+        frequency: 'MENSUAL',
+        active: true,
+        expense_category: 'Servicios Públicos',
+        expense_keywords: ['luz', 'energia', 'energía', 'agua', 'internet', 'afinia']
+      }
+    ]
+  };
+
+  // Palabras clave de insumos que SÍ están controlados por receta en Inventario
+  // (para detectar y evitar doble conteo si se registraron en Gastos en lugar de Compras de Inventario)
+  const CONTROLLED_RECIPE_KEYWORDS = [
+    'queso duro', 'queso costeño', 'queso mozzarella', 'cheddar',
+    'pechuga', 'carne molida', 'carne especial', 'chorizo santarrosano',
+    'mega salchicha', 'salchicha americana', 'tocineta',
+    'papa francesa', 'papas a la francesa', 'papas fristers', 'papas fritters',
+    'pan de hamburguesa', 'pan de perro', 'pan perro', 'panes',
+    'postobon', 'bowl empaque', 'bolsa papel kraft'
+  ];
+
+  function sanitizeBudgetConfig(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return JSON.parse(JSON.stringify(DEFAULT_FINANCIAL_BUDGET));
+    }
+    const horizon = raw.horizon === 'DIARIO' ? 'DIARIO' : 'SEMANAL';
+    const useScheduleDays = raw.use_schedule_days !== false;
+    const customDays = Math.min(7, Math.max(1, parseInt(raw.custom_operating_days_per_week, 10) || 5));
+    const weeksPerMonth = Math.min(5, Math.max(4, Number(raw.weeks_per_month) || 4));
+    const deductExpenses = raw.deduct_registered_expenses !== false;
+
+    const validFreqs = new Set(['DIARIO', 'SEMANAL', 'QUINCENAL', 'MENSUAL']);
+    const validGroups = new Set(['VARIABLE_COCINA', 'FIJO_OPERATIVO']);
+
+    const rawItems = Array.isArray(raw.items) ? raw.items : DEFAULT_FINANCIAL_BUDGET.items;
+    const items = rawItems
+      .filter((it) => it && typeof it === 'object' && String(it.name || '').trim())
+      .slice(0, 60)
+      .map((it, idx) => {
+        const freq = validFreqs.has(String(it.frequency || '').toUpperCase())
+          ? String(it.frequency).toUpperCase()
+          : 'SEMANAL';
+        const grp = validGroups.has(String(it.group || '').toUpperCase())
+          ? String(it.group).toUpperCase()
+          : 'FIJO_OPERATIVO';
+        const keywords = Array.isArray(it.expense_keywords)
+          ? it.expense_keywords.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean).slice(0, 20)
+          : String(it.expense_keywords || '')
+              .split(',')
+              .map((k) => k.trim().toLowerCase())
+              .filter(Boolean)
+              .slice(0, 20);
+
+        return {
+          id: String(it.id || `item_${Date.now()}_${idx}`).slice(0, 64),
+          group: grp,
+          name: String(it.name).trim().slice(0, 140),
+          amount: Math.max(0, Math.round(Number(it.amount) || 0)),
+          frequency: freq,
+          active: it.active !== false,
+          expense_category: String(it.expense_category || '').trim().slice(0, 80),
+          expense_keywords: keywords
+        };
+      });
+
+    return {
+      horizon,
+      use_schedule_days: useScheduleDays,
+      custom_operating_days_per_week: customDays,
+      weeks_per_month: weeksPerMonth,
+      deduct_registered_expenses: deductExpenses,
+      items
+    };
+  }
+
+  function computeItemRates(item, operatingDaysPerWeek, weeksPerMonth = 4) {
+    const amt = item.active ? Math.max(0, Number(item.amount) || 0) : 0;
+    const daysW = Math.max(1, operatingDaysPerWeek);
+    const daysBiweekly = daysW * 2;
+    const daysMonth = daysW * weeksPerMonth;
+
+    let daily = 0;
+    let weekly = 0;
+    let biweekly = 0;
+    let monthly = 0;
+
+    switch (item.frequency) {
+      case 'DIARIO':
+        daily = amt;
+        weekly = amt * daysW;
+        biweekly = amt * daysBiweekly;
+        monthly = amt * daysMonth;
+        break;
+      case 'QUINCENAL':
+        biweekly = amt;
+        weekly = amt / 2;
+        daily = amt / daysBiweekly;
+        monthly = amt * (weeksPerMonth / 2);
+        break;
+      case 'MENSUAL':
+        monthly = amt;
+        weekly = amt / weeksPerMonth;
+        biweekly = (amt / weeksPerMonth) * 2;
+        daily = amt / daysMonth;
+        break;
+      case 'SEMANAL':
+      default:
+        weekly = amt;
+        daily = amt / daysW;
+        biweekly = amt * 2;
+        monthly = amt * weeksPerMonth;
+        break;
+    }
+
+    return {
+      daily: Math.round(daily),
+      weekly: Math.round(weekly),
+      biweekly: Math.round(biweekly),
+      monthly: Math.round(monthly)
+    };
+  }
+
+  async function loadOrInitBudgetConfig() {
+    const { rows } = await pool.query(`
+      SELECT plan_data, updated_at
+      FROM pedidos_app_production_plans
+      WHERE id = 2
+      LIMIT 1
+    `);
+    if (rows.length && rows[0].plan_data && typeof rows[0].plan_data === 'object' && Array.isArray(rows[0].plan_data.items)) {
+      return {
+        config: sanitizeBudgetConfig(rows[0].plan_data),
+        updated_at: rows[0].updated_at
+      };
+    }
+    const seeded = sanitizeBudgetConfig(DEFAULT_FINANCIAL_BUDGET);
+    const ins = await pool.query(`
+      INSERT INTO pedidos_app_production_plans (id, name, is_active, plan_data, notes, created_by, updated_at)
+      VALUES (2, 'PRESUPUESTO_FINANCIERO_SOBRES', FALSE, $1::jsonb, 'Configuración editable de gastos fijos e insumos variables sin receta', 'Sistema', NOW())
+      ON CONFLICT (id) DO UPDATE SET
+        is_active = FALSE,
+        plan_data = EXCLUDED.plan_data,
+        updated_at = NOW()
+      RETURNING updated_at
+    `, [JSON.stringify(seeded)]);
+    return { config: seeded, updated_at: ins.rows[0]?.updated_at || new Date() };
+  }
+
+  // Consultar resumen financiero en tiempo real (Sobres diarios/semanales + Historial 28d + Gastos de la semana)
+  app.get('/api/pedidos/admin/production/financial-summary', authenticateToken, async (req, res) => {
+    try {
+      const requestedDate = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date
+        : null;
+
+      const [
+        budgetLoaded,
+        scheduleRes,
+        dateContextRes,
+        comboCompRes,
+        history28Res
+      ] = await Promise.all([
+        loadOrInitBudgetConfig(),
+        pool.query(`
+          SELECT day_of_week, is_active
+          FROM pedidos_app_horarios
+          ORDER BY id ASC
+        `).catch(() => ({ rows: [] })),
+        pool.query(`
+          WITH ref AS (
+            SELECT COALESCE($1::date, (NOW() AT TIME ZONE 'America/Bogota')::date) AS target_date
+          )
+          SELECT 
+            target_date::text AS target_date,
+            date_trunc('week', target_date::timestamp)::date::text AS week_start,
+            (date_trunc('week', target_date::timestamp)::date + 6)::text AS week_end
+          FROM ref
+        `, [requestedDate]),
+        pool.query(`
+          SELECT cc.combo_product_id, cc.component_product_id, cc.quantity, p.title AS component_title
+          FROM pedidos_app_combo_components cc
+          LEFT JOIN pedidos_app_products p ON p.id = cc.component_product_id
+        `).catch(() => ({ rows: [] })),
+        pool.query(`
+          SELECT 
+            COUNT(*)::int AS orders_28d,
+            COALESCE(SUM(total - COALESCE(delivery_fee, 0)), 0)::bigint AS food_revenue_28d,
+            COALESCE(SUM(COALESCE(total_cogs, 0)), 0)::numeric(14,2) AS recipe_cogs_28d
+          FROM pedidos_app_orders
+          WHERE status IN ('Entregado', 'Completado')
+            AND created_at >= NOW() - INTERVAL '28 days'
+        `)
+      ]);
+
+      const { config: budgetConfig, updated_at: budgetUpdatedAt } = budgetLoaded;
+      const activeScheduleDays = scheduleRes.rows.filter((r) => r.is_active).map((r) => r.day_of_week);
+      const scheduleDaysCount = activeScheduleDays.length > 0 ? activeScheduleDays.length : 5;
+      const operatingDaysPerWeek = budgetConfig.use_schedule_days
+        ? scheduleDaysCount
+        : budgetConfig.custom_operating_days_per_week;
+
+      const { target_date: targetDate, week_start: weekStart, week_end: weekEnd } = dateContextRes.rows[0];
+
+      // Ventas por producto en los últimos 28 días para sugerencia inteligente de metas
+      const [prodHistoryRes, weekOrdersRes, weekExpensesRes] = await Promise.all([
+        pool.query(`
+          SELECT 
+            COALESCE(item->>'id', item->>'product_id', '') AS product_id,
+            item->>'title' AS title,
+            SUM(COALESCE((item->>'quantity')::int, 1))::int AS qty_28d
+          FROM pedidos_app_orders o
+          CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.cart_json, '[]'::jsonb)) item
+          WHERE o.status IN ('Entregado', 'Completado')
+            AND o.created_at >= NOW() - INTERVAL '28 days'
+          GROUP BY 1, 2
+        `),
+        pool.query(`
+          SELECT 
+            id,
+            (created_at AT TIME ZONE 'America/Bogota')::date::text AS sale_date,
+            status,
+            GREATEST(0, COALESCE(total, 0) - COALESCE(delivery_fee, 0))::numeric AS food_total,
+            COALESCE(total_cogs, 0)::numeric AS cogs,
+            COALESCE(cart_json, '[]'::jsonb) AS cart_json
+          FROM pedidos_app_orders
+          WHERE status <> 'Cancelado'
+            AND (created_at AT TIME ZONE 'America/Bogota')::date >= $1::date
+            AND (created_at AT TIME ZONE 'America/Bogota')::date <= $2::date
+        `, [weekStart, weekEnd]),
+        pool.query(`
+          SELECT id, category, description, provider, amount::numeric AS amount, expense_date::date::text AS expense_date, items
+          FROM pedidos_app_expenses
+          WHERE expense_date::date >= $1::date AND expense_date::date <= $2::date
+          ORDER BY expense_date DESC, id DESC
+        `, [weekStart, weekEnd]).catch(() => ({ rows: [] }))
+      ]);
+
+      // 1. Sugerencias históricas 28d (4 semanas)
+      const suggestedWeeklyTargets = {};
+      const suggestedDailyTargets = {};
+      for (const row of prodHistoryRes.rows) {
+        const pid = String(row.product_id || '').trim();
+        if (!pid) continue;
+        const q28 = Number(row.qty_28d) || 0;
+        if (q28 > 0) {
+          const wk = Math.max(1, Math.ceil(q28 / 4));
+          const dy = Math.max(1, Math.ceil(wk / Math.max(1, operatingDaysPerWeek)));
+          suggestedWeeklyTargets[pid] = (suggestedWeeklyTargets[pid] || 0) + wk;
+          suggestedDailyTargets[pid] = (suggestedDailyTargets[pid] || 0) + dy;
+        }
+      }
+
+      // 2. Ventas reales del día objetivo y de la semana actual (Mié-Dom / Lun-Dom)
+      let dayOrdersCount = 0;
+      let dayFoodRevenue = 0;
+      let dayRecipeCogs = 0;
+      const daySoldByProduct = {};
+
+      let weekOrdersCount = 0;
+      let weekFoodRevenue = 0;
+      let weekRecipeCogs = 0;
+      const weekSoldByProduct = {};
+      const distinctWeekDaysWorked = new Set();
+
+      for (const ord of weekOrdersRes.rows) {
+        const isTargetDay = ord.sale_date === targetDate;
+        const fRev = Number(ord.food_total) || 0;
+        const fCogs = Number(ord.cogs) || 0;
+
+        weekOrdersCount += 1;
+        weekFoodRevenue += fRev;
+        weekRecipeCogs += fCogs;
+        distinctWeekDaysWorked.add(ord.sale_date);
+
+        if (isTargetDay) {
+          dayOrdersCount += 1;
+          dayFoodRevenue += fRev;
+          dayRecipeCogs += fCogs;
+        }
+
+        const cartArr = Array.isArray(ord.cart_json) ? ord.cart_json : [];
+        for (const cItem of cartArr) {
+          const pid = String(cItem?.id || cItem?.product_id || '').trim();
+          const qty = Math.max(1, parseInt(cItem?.quantity || cItem?.qty || 1, 10) || 1);
+          if (pid) {
+            weekSoldByProduct[pid] = (weekSoldByProduct[pid] || 0) + qty;
+            if (isTargetDay) {
+              daySoldByProduct[pid] = (daySoldByProduct[pid] || 0) + qty;
+            }
+          }
+        }
+      }
+
+      // 3. Clasificar gastos registrados en el día y la semana (sin duplicar compras de receta)
+      const computedItems = budgetConfig.items.map((it) => ({
+        ...it,
+        rates: computeItemRates(it, operatingDaysPerWeek, budgetConfig.weeks_per_month),
+        spent_today: 0,
+        spent_week: 0
+      }));
+
+      const controlledDuplicateWarnings = [];
+      let unmatchedWeekExpenses = 0;
+
+      function matchExpenseLine(categoryStr, descStr, amountVal, expDate) {
+        const text = `${categoryStr || ''} ${descStr || ''}`.toLowerCase();
+        const isControlledDuplicate = CONTROLLED_RECIPE_KEYWORDS.some((kw) => text.includes(kw));
+        if (isControlledDuplicate) {
+          controlledDuplicateWarnings.push({
+            date: expDate,
+            description: descStr || categoryStr,
+            amount: Math.round(amountVal)
+          });
+          return;
+        }
+
+        // Match por categoría exacta primero o por palabras clave del rubro
+        let matched = computedItems.find(
+          (ci) => ci.active && ci.expense_category && String(categoryStr || '').toLowerCase() === ci.expense_category.toLowerCase()
+        );
+        if (!matched) {
+          matched = computedItems.find(
+            (ci) => ci.active && Array.isArray(ci.expense_keywords) && ci.expense_keywords.some((kw) => kw && text.includes(kw))
+          );
+        }
+
+        if (matched) {
+          matched.spent_week += amountVal;
+          if (expDate === targetDate) {
+            matched.spent_today += amountVal;
+          }
+        } else {
+          unmatchedWeekExpenses += amountVal;
+        }
+      }
+
+      for (const exp of weekExpensesRes.rows) {
+        const expAmt = Number(exp.amount) || 0;
+        if (Array.isArray(exp.items) && exp.items.length > 0) {
+          let sumLines = 0;
+          for (const li of exp.items) {
+            sumLines += (Number(li.price) || 0) * (Number(li.quantity) || 1);
+          }
+          if (sumLines > 0 && Math.abs(sumLines - expAmt) <= expAmt * 0.35) {
+            for (const li of exp.items) {
+              const lineAmt = (Number(li.price) || 0) * (Number(li.quantity) || 1);
+              matchExpenseLine(exp.category, li.name || exp.description, lineAmt, exp.expense_date);
+            }
+            continue;
+          }
+        }
+        matchExpenseLine(exp.category, exp.description, expAmt, exp.expense_date);
+      }
+
+      // 4. Totales por sobre (Variable Cocina vs Fijo Operativo)
+      const variableItems = computedItems.filter((i) => i.group === 'VARIABLE_COCINA');
+      const fixedItems = computedItems.filter((i) => i.group === 'FIJO_OPERATIVO');
+
+      const sumRates = (arr, field) => arr.reduce((acc, x) => acc + (x.rates[field] || 0), 0);
+      const sumSpent = (arr, field) => Math.round(arr.reduce((acc, x) => acc + (x[field] || 0), 0));
+
+      const variableDailyQuota = sumRates(variableItems, 'daily');
+      const variableWeeklyQuota = sumRates(variableItems, 'weekly');
+      const variableMonthlyQuota = sumRates(variableItems, 'monthly');
+      const variableSpentToday = sumSpent(variableItems, 'spent_today');
+      const variableSpentWeek = sumSpent(variableItems, 'spent_week');
+
+      const fixedDailyQuota = sumRates(fixedItems, 'daily');
+      const fixedWeeklyQuota = sumRates(fixedItems, 'weekly');
+      const fixedMonthlyQuota = sumRates(fixedItems, 'monthly');
+      const fixedSpentToday = sumSpent(fixedItems, 'spent_today');
+      const fixedSpentWeek = sumSpent(fixedItems, 'spent_week');
+
+      // Margen bruto histórico real de recetas (últimos 28 días) para calcular Punto de Equilibrio
+      const rev28 = Number(history28Res.rows[0]?.food_revenue_28d) || 0;
+      const cogs28 = Number(history28Res.rows[0]?.recipe_cogs_28d) || 0;
+      const avgGrossMarginRatio = rev28 > 0
+        ? Math.min(0.85, Math.max(0.15, (rev28 - cogs28) / rev28))
+        : 0.43;
+
+      const totalNonRecipeDailyQuota = variableDailyQuota + fixedDailyQuota;
+      const totalNonRecipeWeeklyQuota = variableWeeklyQuota + fixedWeeklyQuota;
+
+      const dailyBreakEvenSales = Math.round(totalNonRecipeDailyQuota / avgGrossMarginRatio);
+      const weeklyBreakEvenSales = Math.round(totalNonRecipeWeeklyQuota / avgGrossMarginRatio);
+
+      // Cálculo de los 4 sobres para HOY y para LA SEMANA
+      const deduct = budgetConfig.deduct_registered_expenses;
+      const dayEnvelope1Recipes = Math.round(dayRecipeCogs);
+      const dayEnvelope2VariableNet = deduct ? Math.max(0, variableDailyQuota - variableSpentToday) : variableDailyQuota;
+      const dayEnvelope3FixedNet = deduct ? Math.max(0, fixedDailyQuota - fixedSpentToday) : fixedDailyQuota;
+      // Ganancia libre económica real del día = Venta Comida - Costo Receta - Cuota Variable - Cuota Fija
+      const dayEconomicNetProfit = Math.round(dayFoodRevenue - dayEnvelope1Recipes - variableDailyQuota - fixedDailyQuota);
+      // Efectivo restante en caja después de apartar sobres pendientes y considerando lo ya pagado hoy de caja
+      const dayCashRemainingAfterReserves = Math.round(
+        dayFoodRevenue - dayEnvelope1Recipes - (deduct ? (variableSpentToday + dayEnvelope2VariableNet + fixedSpentToday + dayEnvelope3FixedNet) : (variableDailyQuota + fixedDailyQuota))
+      );
+
+      const daysWorkedInWeek = Math.max(1, distinctWeekDaysWorked.size);
+      const weekEnvelope1Recipes = Math.round(weekRecipeCogs);
+      const weekEnvelope2VariableNet = deduct ? Math.max(0, variableWeeklyQuota - variableSpentWeek) : variableWeeklyQuota;
+      const weekEnvelope3FixedNet = deduct ? Math.max(0, fixedWeeklyQuota - fixedSpentWeek) : fixedWeeklyQuota;
+      const weekEconomicNetProfit = Math.round(weekFoodRevenue - weekEnvelope1Recipes - variableWeeklyQuota - fixedWeeklyQuota);
+
+      res.json({
+        status: 'ok',
+        target_date: targetDate,
+        week_range: { start: weekStart, end: weekEnd },
+        schedule: {
+          active_days: activeScheduleDays,
+          schedule_days_count: scheduleDaysCount,
+          operating_days_per_week: operatingDaysPerWeek,
+          operating_days_per_fortnight: operatingDaysPerWeek * 2,
+          operating_days_per_month: operatingDaysPerWeek * budgetConfig.weeks_per_month
+        },
+        budget: {
+          ...budgetConfig,
+          updated_at: budgetUpdatedAt,
+          items: computedItems.map((ci) => ({
+            ...ci,
+            spent_today: Math.round(ci.spent_today),
+            spent_week: Math.round(ci.spent_week),
+            remaining_week: Math.max(0, ci.rates.weekly - Math.round(ci.spent_week))
+          }))
+        },
+        totals: {
+          variable: {
+            daily: variableDailyQuota,
+            weekly: variableWeeklyQuota,
+            monthly: variableMonthlyQuota,
+            spent_today: variableSpentToday,
+            spent_week: variableSpentWeek,
+            net_to_reserve_today: dayEnvelope2VariableNet,
+            net_to_reserve_week: weekEnvelope2VariableNet
+          },
+          fixed: {
+            daily: fixedDailyQuota,
+            weekly: fixedWeeklyQuota,
+            monthly: fixedMonthlyQuota,
+            spent_today: fixedSpentToday,
+            spent_week: fixedSpentWeek,
+            net_to_reserve_today: dayEnvelope3FixedNet,
+            net_to_reserve_week: weekEnvelope3FixedNet
+          },
+          combined_daily_quota: totalNonRecipeDailyQuota,
+          combined_weekly_quota: totalNonRecipeWeeklyQuota,
+          combined_monthly_quota: variableMonthlyQuota + fixedMonthlyQuota,
+          avg_gross_margin_pct: Math.round(avgGrossMarginRatio * 1000) / 10,
+          daily_break_even_sales: dailyBreakEvenSales,
+          weekly_break_even_sales: weeklyBreakEvenSales
+        },
+        envelopes: {
+          day: {
+            orders_count: dayOrdersCount,
+            food_revenue: Math.round(dayFoodRevenue),
+            envelope_1_recipes: dayEnvelope1Recipes,
+            envelope_2_variable_quota: variableDailyQuota,
+            envelope_2_variable_spent: variableSpentToday,
+            envelope_2_variable_to_save: dayEnvelope2VariableNet,
+            envelope_3_fixed_quota: fixedDailyQuota,
+            envelope_3_fixed_spent: fixedSpentToday,
+            envelope_3_fixed_to_save: dayEnvelope3FixedNet,
+            envelope_4_net_profit: dayEconomicNetProfit,
+            cash_after_all_reserves: dayCashRemainingAfterReserves,
+            sold_by_product: daySoldByProduct
+          },
+          week: {
+            orders_count: weekOrdersCount,
+            days_worked_so_far: distinctWeekDaysWorked.size,
+            days_worked_effective: daysWorkedInWeek,
+            food_revenue: Math.round(weekFoodRevenue),
+            envelope_1_recipes: weekEnvelope1Recipes,
+            envelope_2_variable_quota: variableWeeklyQuota,
+            envelope_2_variable_spent: variableSpentWeek,
+            envelope_2_variable_to_save: weekEnvelope2VariableNet,
+            envelope_3_fixed_quota: fixedWeeklyQuota,
+            envelope_3_fixed_spent: fixedSpentWeek,
+            envelope_3_fixed_to_save: weekEnvelope3FixedNet,
+            envelope_4_net_profit: weekEconomicNetProfit,
+            sold_by_product: weekSoldByProduct
+          }
+        },
+        history_28d: {
+          orders_count: Number(history28Res.rows[0]?.orders_28d) || 0,
+          food_revenue: rev28,
+          avg_weekly_revenue: Math.round(rev28 / 4),
+          suggested_weekly_targets: suggestedWeeklyTargets,
+          suggested_daily_targets: suggestedDailyTargets
+        },
+        anti_duplication: {
+          controlled_items_in_expenses_week: controlledDuplicateWarnings,
+          unmatched_week_expenses: Math.round(unmatchedWeekExpenses)
+        },
+        combo_components: comboCompRes.rows
+      });
+    } catch (error) {
+      return sendInternalError(res, error, 'No fue posible calcular el resumen financiero de producción.', { component: 'inventory-advanced-api' });
+    }
+  });
+
+  // Guardar configuración editable del presupuesto operativo (sin tocar stock de inventario)
+  app.put('/api/pedidos/admin/production/financial-budget', authenticateToken, async (req, res) => {
+    try {
+      const cleanBudget = sanitizeBudgetConfig(req.body?.budget || req.body);
+      const createdBy = req.user?.username || 'Admin';
+
+      const { rows } = await pool.query(`
+        INSERT INTO pedidos_app_production_plans (id, name, is_active, plan_data, notes, created_by, updated_at)
+        VALUES (2, 'PRESUPUESTO_FINANCIERO_SOBRES', FALSE, $1::jsonb, 'Configuración editable de gastos fijos e insumos variables sin receta', $2, NOW())
+        ON CONFLICT (id) DO UPDATE SET
+          is_active = FALSE,
+          plan_data = EXCLUDED.plan_data,
+          created_by = EXCLUDED.created_by,
+          updated_at = NOW()
+        RETURNING plan_data, updated_at
+      `, [JSON.stringify(cleanBudget), createdBy]);
+
+      res.json({
+        status: 'ok',
+        budget: rows[0].plan_data,
+        updated_at: rows[0].updated_at
+      });
+    } catch (error) {
+      return sendInternalError(res, error, 'No fue posible guardar el presupuesto operativo.', { component: 'inventory-advanced-api' });
     }
   });
 
