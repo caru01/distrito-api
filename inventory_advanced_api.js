@@ -795,6 +795,115 @@ module.exports = function(app, { pool, authenticateToken }) {
     };
   }
 
+  // Evalúa cuánto lleva pagado cada rubro en su propio periodo natural
+  // (Hoy / Semana Lun-Dom / Quincena 1-15 o 16-fin / Mes calendario)
+  // para que un gasto mensual ya comprado quede en $0 el resto del mes sin afectar otros rubros,
+  // y los semanales se reinicien automáticamente al iniciar una semana nueva (Lunes).
+  function computeItemCoverage(item, rates, deduct = true) {
+    const isActive = item.active !== false;
+    const freq = String(item.frequency || 'SEMANAL').toUpperCase();
+    const spentToday = Math.max(0, Math.round(Number(item.spent_today) || 0));
+    const spentWeek = Math.max(0, Math.round(Number(item.spent_week) || 0));
+    const spentFortnight = Math.max(0, Math.round(Number(item.spent_fortnight) || 0));
+    const spentMonth = Math.max(0, Math.round(Number(item.spent_month) || 0));
+
+    let periodTarget = rates.weekly;
+    let spentInPeriod = spentWeek;
+    let periodLabel = 'Semana';
+    let coveredBadge = 'Semana cubierta';
+
+    if (freq === 'DIARIO') {
+      periodTarget = rates.daily;
+      spentInPeriod = spentToday;
+      periodLabel = 'Hoy';
+      coveredBadge = 'Hoy cubierto';
+    } else if (freq === 'QUINCENAL') {
+      periodTarget = rates.biweekly;
+      spentInPeriod = spentFortnight;
+      periodLabel = 'Quincena';
+      coveredBadge = 'Quincena cubierta';
+    } else if (freq === 'MENSUAL') {
+      periodTarget = rates.monthly;
+      spentInPeriod = spentMonth;
+      periodLabel = 'Mes';
+      coveredBadge = 'Mes cubierto';
+    }
+
+    const periodRemaining = isActive ? Math.max(0, periodTarget - spentInPeriod) : 0;
+    const isPeriodCovered = isActive && periodTarget > 0 && periodRemaining === 0;
+
+    if (!isActive) {
+      return {
+        period_label: periodLabel,
+        covered_badge: coveredBadge,
+        period_target: 0,
+        spent_in_period: spentInPeriod,
+        period_remaining: 0,
+        is_period_covered: false,
+        to_save_week: 0,
+        to_save_today: 0,
+        deducted_week: 0,
+        deducted_today: 0
+      };
+    }
+
+    if (!deduct) {
+      return {
+        period_label: periodLabel,
+        covered_badge: coveredBadge,
+        period_target: periodTarget,
+        spent_in_period: spentInPeriod,
+        period_remaining: periodRemaining,
+        is_period_covered: isPeriodCovered,
+        to_save_week: rates.weekly,
+        to_save_today: rates.daily,
+        deducted_week: 0,
+        deducted_today: 0
+      };
+    }
+
+    let toSaveWeek = 0;
+    if (freq === 'MENSUAL' || freq === 'QUINCENAL') {
+      const spentBeforeThisWeek = Math.max(0, spentInPeriod - spentWeek);
+      const remainingAtWeekStart = Math.max(0, periodTarget - spentBeforeThisWeek);
+      const weekNeeded = Math.min(rates.weekly, remainingAtWeekStart);
+      toSaveWeek = Math.max(0, weekNeeded - spentWeek);
+    } else {
+      toSaveWeek = Math.max(0, rates.weekly - spentWeek);
+    }
+
+    let toSaveToday = 0;
+    if (freq === 'DIARIO') {
+      toSaveToday = Math.max(0, rates.daily - spentToday);
+    } else {
+      const spentBeforeTodayInWeek = Math.max(0, spentWeek - spentToday);
+      let remainingAtDayStartInWeek = 0;
+      if (freq === 'MENSUAL' || freq === 'QUINCENAL') {
+        const spentBeforeThisWeek = Math.max(0, spentInPeriod - spentWeek);
+        const remainingAtWeekStart = Math.max(0, periodTarget - spentBeforeThisWeek);
+        const weekCap = Math.min(rates.weekly, remainingAtWeekStart);
+        remainingAtDayStartInWeek = Math.max(0, weekCap - spentBeforeTodayInWeek);
+      } else {
+        remainingAtDayStartInWeek = Math.max(0, rates.weekly - spentBeforeTodayInWeek);
+      }
+      const dayNeeded = Math.min(rates.daily, remainingAtDayStartInWeek);
+      toSaveToday = Math.max(0, dayNeeded - spentToday);
+    }
+
+    return {
+      period_label: periodLabel,
+      covered_badge: coveredBadge,
+      period_target: periodTarget,
+      spent_in_period: spentInPeriod,
+      period_remaining: periodRemaining,
+      is_period_covered: isPeriodCovered,
+      to_save_week: toSaveWeek,
+      to_save_today: toSaveToday,
+      deducted_week: Math.max(0, rates.weekly - toSaveWeek),
+      deducted_today: Math.max(0, rates.daily - toSaveToday)
+    };
+  }
+
   async function loadOrInitBudgetConfig() {
     const { rows } = await pool.query(`
       SELECT plan_data, updated_at
@@ -844,12 +953,35 @@ module.exports = function(app, { pool, authenticateToken }) {
         pool.query(`
           WITH ref AS (
             SELECT COALESCE($1::date, (NOW() AT TIME ZONE 'America/Bogota')::date) AS target_date
+          ),
+          bounds AS (
+            SELECT
+              target_date,
+              date_trunc('week', target_date::timestamp)::date AS week_start,
+              (date_trunc('week', target_date::timestamp)::date + 6) AS week_end,
+              date_trunc('month', target_date::timestamp)::date AS month_start,
+              (date_trunc('month', target_date::timestamp) + INTERVAL '1 month - 1 day')::date AS month_end,
+              CASE
+                WHEN EXTRACT(DAY FROM target_date) <= 15 THEN date_trunc('month', target_date::timestamp)::date
+                ELSE (date_trunc('month', target_date::timestamp)::date + 15)
+              END AS fortnight_start,
+              CASE
+                WHEN EXTRACT(DAY FROM target_date) <= 15 THEN (date_trunc('month', target_date::timestamp)::date + 14)
+                ELSE (date_trunc('month', target_date::timestamp) + INTERVAL '1 month - 1 day')::date
+              END AS fortnight_end
+            FROM ref
           )
           SELECT 
             target_date::text AS target_date,
-            date_trunc('week', target_date::timestamp)::date::text AS week_start,
-            (date_trunc('week', target_date::timestamp)::date + 6)::text AS week_end
-          FROM ref
+            week_start::text AS week_start,
+            week_end::text AS week_end,
+            month_start::text AS month_start,
+            month_end::text AS month_end,
+            fortnight_start::text AS fortnight_start,
+            fortnight_end::text AS fortnight_end,
+            LEAST(month_start, week_start)::text AS query_min_date,
+            GREATEST(month_end, week_end)::text AS query_max_date
+          FROM bounds
         `, [requestedDate]),
         pool.query(`
           SELECT cc.combo_product_id, cc.component_product_id, cc.quantity, p.title AS component_title
@@ -874,10 +1006,20 @@ module.exports = function(app, { pool, authenticateToken }) {
         ? scheduleDaysCount
         : budgetConfig.custom_operating_days_per_week;
 
-      const { target_date: targetDate, week_start: weekStart, week_end: weekEnd } = dateContextRes.rows[0];
+      const {
+        target_date: targetDate,
+        week_start: weekStart,
+        week_end: weekEnd,
+        month_start: monthStart,
+        month_end: monthEnd,
+        fortnight_start: fortnightStart,
+        fortnight_end: fortnightEnd,
+        query_min_date: queryMinDate,
+        query_max_date: queryMaxDate
+      } = dateContextRes.rows[0];
 
       // Ventas por producto en los últimos 28 días para sugerencia inteligente de metas
-      const [prodHistoryRes, weekOrdersRes, weekExpensesRes] = await Promise.all([
+      const [prodHistoryRes, weekOrdersRes, periodExpensesRes] = await Promise.all([
         pool.query(`
           SELECT 
             COALESCE(item->>'id', item->>'product_id', '') AS product_id,
@@ -907,7 +1049,7 @@ module.exports = function(app, { pool, authenticateToken }) {
           FROM pedidos_app_expenses
           WHERE expense_date::date >= $1::date AND expense_date::date <= $2::date
           ORDER BY expense_date DESC, id DESC
-        `, [weekStart, weekEnd]).catch(() => ({ rows: [] }))
+        `, [queryMinDate, queryMaxDate]).catch(() => ({ rows: [] }))
       ]);
 
       // 1. Sugerencias históricas 28d (4 semanas)
@@ -966,26 +1108,35 @@ module.exports = function(app, { pool, authenticateToken }) {
         }
       }
 
-      // 3. Clasificar gastos registrados en el día y la semana (sin duplicar compras de receta)
+      // 3. Clasificar gastos registrados por Día / Semana / Quincena / Mes (sin duplicar compras de receta)
       const computedItems = budgetConfig.items.map((it) => ({
         ...it,
         rates: computeItemRates(it, operatingDaysPerWeek, budgetConfig.weeks_per_month),
         spent_today: 0,
-        spent_week: 0
+        spent_week: 0,
+        spent_fortnight: 0,
+        spent_month: 0
       }));
 
       const controlledDuplicateWarnings = [];
       let unmatchedWeekExpenses = 0;
 
       function matchExpenseLine(categoryStr, descStr, amountVal, expDate) {
+        const isInWeek = expDate >= weekStart && expDate <= weekEnd;
+        const isInFortnight = expDate >= fortnightStart && expDate <= fortnightEnd;
+        const isInMonth = expDate >= monthStart && expDate <= monthEnd;
+        const isToday = expDate === targetDate;
+
         const text = `${categoryStr || ''} ${descStr || ''}`.toLowerCase();
         const isControlledDuplicate = CONTROLLED_RECIPE_KEYWORDS.some((kw) => text.includes(kw));
         if (isControlledDuplicate) {
-          controlledDuplicateWarnings.push({
-            date: expDate,
-            description: descStr || categoryStr,
-            amount: Math.round(amountVal)
-          });
+          if (isInWeek) {
+            controlledDuplicateWarnings.push({
+              date: expDate,
+              description: descStr || categoryStr,
+              amount: Math.round(amountVal)
+            });
+          }
           return;
         }
 
@@ -1000,16 +1151,16 @@ module.exports = function(app, { pool, authenticateToken }) {
         }
 
         if (matched) {
-          matched.spent_week += amountVal;
-          if (expDate === targetDate) {
-            matched.spent_today += amountVal;
-          }
-        } else {
+          if (isToday) matched.spent_today += amountVal;
+          if (isInWeek) matched.spent_week += amountVal;
+          if (isInFortnight) matched.spent_fortnight += amountVal;
+          if (isInMonth) matched.spent_month += amountVal;
+        } else if (isInWeek) {
           unmatchedWeekExpenses += amountVal;
         }
       }
 
-      for (const exp of weekExpensesRes.rows) {
+      for (const exp of periodExpensesRes.rows) {
         const expAmt = Number(exp.amount) || 0;
         if (Array.isArray(exp.items) && exp.items.length > 0) {
           let sumLines = 0;
@@ -1027,24 +1178,38 @@ module.exports = function(app, { pool, authenticateToken }) {
         matchExpenseLine(exp.category, exp.description, expAmt, exp.expense_date);
       }
 
-      // 4. Totales por sobre (Variable Cocina vs Fijo Operativo)
-      const variableItems = computedItems.filter((i) => i.group === 'VARIABLE_COCINA');
-      const fixedItems = computedItems.filter((i) => i.group === 'FIJO_OPERATIVO');
+      const deduct = budgetConfig.deduct_registered_expenses;
+      const enrichedItems = computedItems.map((ci) => {
+        const coverage = computeItemCoverage(ci, ci.rates, deduct);
+        return {
+          ...ci,
+          spent_today: Math.round(ci.spent_today),
+          spent_week: Math.round(ci.spent_week),
+          spent_fortnight: Math.round(ci.spent_fortnight),
+          spent_month: Math.round(ci.spent_month),
+          remaining_week: coverage.to_save_week,
+          ...coverage
+        };
+      });
+
+      // 4. Totales por sobre (Variable Cocina vs Fijo Operativo) evaluando cobertura por rubro
+      const variableItems = enrichedItems.filter((i) => i.group === 'VARIABLE_COCINA');
+      const fixedItems = enrichedItems.filter((i) => i.group === 'FIJO_OPERATIVO');
 
       const sumRates = (arr, field) => arr.reduce((acc, x) => acc + (x.rates[field] || 0), 0);
-      const sumSpent = (arr, field) => Math.round(arr.reduce((acc, x) => acc + (x[field] || 0), 0));
+      const sumField = (arr, field) => Math.round(arr.reduce((acc, x) => acc + (Number(x[field]) || 0), 0));
 
       const variableDailyQuota = sumRates(variableItems, 'daily');
       const variableWeeklyQuota = sumRates(variableItems, 'weekly');
       const variableMonthlyQuota = sumRates(variableItems, 'monthly');
-      const variableSpentToday = sumSpent(variableItems, 'spent_today');
-      const variableSpentWeek = sumSpent(variableItems, 'spent_week');
+      const variableSpentToday = sumField(variableItems, 'spent_today');
+      const variableSpentWeek = sumField(variableItems, 'spent_week');
 
       const fixedDailyQuota = sumRates(fixedItems, 'daily');
       const fixedWeeklyQuota = sumRates(fixedItems, 'weekly');
       const fixedMonthlyQuota = sumRates(fixedItems, 'monthly');
-      const fixedSpentToday = sumSpent(fixedItems, 'spent_today');
-      const fixedSpentWeek = sumSpent(fixedItems, 'spent_week');
+      const fixedSpentToday = sumField(fixedItems, 'spent_today');
+      const fixedSpentWeek = sumField(fixedItems, 'spent_week');
 
       // Margen bruto histórico real de recetas (últimos 28 días) para calcular Punto de Equilibrio
       const rev28 = Number(history28Res.rows[0]?.food_revenue_28d) || 0;
@@ -1059,28 +1224,27 @@ module.exports = function(app, { pool, authenticateToken }) {
       const dailyBreakEvenSales = Math.round(totalNonRecipeDailyQuota / avgGrossMarginRatio);
       const weeklyBreakEvenSales = Math.round(totalNonRecipeWeeklyQuota / avgGrossMarginRatio);
 
-      // Cálculo de los 4 sobres para HOY y para LA SEMANA
-      const deduct = budgetConfig.deduct_registered_expenses;
+      // Cálculo de los 4 sobres para HOY y para LA SEMANA (respetando cobertura mensual/quincenal/semanal por rubro)
       const dayEnvelope1Recipes = Math.round(dayRecipeCogs);
-      const dayEnvelope2VariableNet = deduct ? Math.max(0, variableDailyQuota - variableSpentToday) : variableDailyQuota;
-      const dayEnvelope3FixedNet = deduct ? Math.max(0, fixedDailyQuota - fixedSpentToday) : fixedDailyQuota;
-      // Ganancia libre económica real del día = Venta Comida - Costo Receta - Cuota Variable - Cuota Fija
+      const dayEnvelope2VariableNet = deduct ? sumField(variableItems, 'to_save_today') : variableDailyQuota;
+      const dayEnvelope3FixedNet = deduct ? sumField(fixedItems, 'to_save_today') : fixedDailyQuota;
       const dayEconomicNetProfit = Math.round(dayFoodRevenue - dayEnvelope1Recipes - variableDailyQuota - fixedDailyQuota);
-      // Efectivo restante en caja después de apartar sobres pendientes y considerando lo ya pagado hoy de caja
       const dayCashRemainingAfterReserves = Math.round(
         dayFoodRevenue - dayEnvelope1Recipes - (deduct ? (variableSpentToday + dayEnvelope2VariableNet + fixedSpentToday + dayEnvelope3FixedNet) : (variableDailyQuota + fixedDailyQuota))
       );
 
       const daysWorkedInWeek = Math.max(1, distinctWeekDaysWorked.size);
       const weekEnvelope1Recipes = Math.round(weekRecipeCogs);
-      const weekEnvelope2VariableNet = deduct ? Math.max(0, variableWeeklyQuota - variableSpentWeek) : variableWeeklyQuota;
-      const weekEnvelope3FixedNet = deduct ? Math.max(0, fixedWeeklyQuota - fixedSpentWeek) : fixedWeeklyQuota;
+      const weekEnvelope2VariableNet = deduct ? sumField(variableItems, 'to_save_week') : variableWeeklyQuota;
+      const weekEnvelope3FixedNet = deduct ? sumField(fixedItems, 'to_save_week') : fixedWeeklyQuota;
       const weekEconomicNetProfit = Math.round(weekFoodRevenue - weekEnvelope1Recipes - variableWeeklyQuota - fixedWeeklyQuota);
 
       res.json({
         status: 'ok',
         target_date: targetDate,
         week_range: { start: weekStart, end: weekEnd },
+        fortnight_range: { start: fortnightStart, end: fortnightEnd },
+        month_range: { start: monthStart, end: monthEnd },
         schedule: {
           active_days: activeScheduleDays,
           schedule_days_count: scheduleDaysCount,
@@ -1091,12 +1255,7 @@ module.exports = function(app, { pool, authenticateToken }) {
         budget: {
           ...budgetConfig,
           updated_at: budgetUpdatedAt,
-          items: computedItems.map((ci) => ({
-            ...ci,
-            spent_today: Math.round(ci.spent_today),
-            spent_week: Math.round(ci.spent_week),
-            remaining_week: Math.max(0, ci.rates.weekly - Math.round(ci.spent_week))
-          }))
+          items: enrichedItems
         },
         totals: {
           variable: {
