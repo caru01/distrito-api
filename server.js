@@ -1643,9 +1643,12 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
         customer.voucher_reference || '',
         customDate,
         customer.reference || customer.deliveryReference || '',
-        paymentCheck.method === 'efectivo' && Number(customer.cashAmount) >= orderTotal
-          ? Math.round(Number(customer.cashAmount) - orderTotal)
-          : null,
+        (() => {
+          const rawCashAmt = customer.cashAmount ?? customer.cash_amount ?? req.body.cashAmount ?? req.body.cash_amount;
+          return paymentCheck.method === 'efectivo' && rawCashAmt !== undefined && rawCashAmt !== null && rawCashAmt !== '' && Number(rawCashAmt) >= orderTotal
+            ? Math.round(Number(rawCashAmt) - orderTotal)
+            : null;
+        })(),
         deliveryFee,
         isDelivery ? deliveryLocation.latitude : null,
         isDelivery ? deliveryLocation.longitude : null,
@@ -3566,7 +3569,8 @@ app.put('/api/pedidos/admin/orders/:id/edit', authenticateToken, requirePermissi
            delivery_place_id = $17, delivery_location_adjusted = $18,
            delivery_apartment = $19, delivery_tower = $20, delivery_floor = $21,
            delivery_fee = $22,
-           crm_contact_id = $23
+           crm_contact_id = $23,
+           change_required = $24
        WHERE id = $11 RETURNING *`,
       [
         cartStr, orderTotal, customer.name, formattedPhone, customer.address,
@@ -3592,6 +3596,14 @@ app.put('/api/pedidos/admin/orders/:id/edit', authenticateToken, requirePermissi
         isDelivery ? String(customer.floor || '').trim().slice(0, 30) || null : null,
         deliveryFee,
         targetCrmContactId,
+        (() => {
+          if (paymentCheck.method !== 'efectivo') return null;
+          const rawCashAmt = customer.cashAmount ?? customer.cash_amount ?? req.body.cashAmount ?? req.body.cash_amount;
+          if (rawCashAmt !== undefined && rawCashAmt !== null && rawCashAmt !== '' && Number(rawCashAmt) >= orderTotal) {
+            return Math.round(Number(rawCashAmt) - orderTotal);
+          }
+          return null;
+        })(),
       ]
     );
     if (currentOrder.status !== 'Cancelado') {

@@ -99,8 +99,30 @@ function buildDriverDeliveryMessage(fullOrder) {
   }).join('\n');
 
   const orderNum = String(fullOrder.id).padStart(4, '0');
-  const totalFmt = '$' + Number(fullOrder.total || 0).toLocaleString('es-CO');
-  const changeInfo = fullOrder.change_required ? `\n🔄 *Cambio para:* $${Number(fullOrder.change_required).toLocaleString('es-CO')}` : '';
+  const totalNum = Number(fullOrder.total || 0);
+  const totalFmt = '$' + totalNum.toLocaleString('es-CO');
+  const rawMethod = String(fullOrder.payment_method || 'efectivo').trim().toLowerCase();
+  const isCash = rawMethod === 'efectivo';
+  const paymentLabel = isCash
+    ? 'Efectivo'
+    : rawMethod === 'transferencia'
+      ? 'Transferencia'
+      : rawMethod === 'compartido'
+        ? 'Compartido'
+        : (fullOrder.payment_method || 'Efectivo');
+
+  let changeInfo = '';
+  if (isCash) {
+    const hasChange = fullOrder.change_required !== null && fullOrder.change_required !== undefined && fullOrder.change_required !== '';
+    if (hasChange) {
+      const changeNum = Math.max(0, Number(fullOrder.change_required) || 0);
+      const paysWithNum = totalNum + changeNum;
+      changeInfo = `\n💴 *Paga con:* $${paysWithNum.toLocaleString('es-CO')}`
+        + `\n🔄 *Cambio a dar:* ${changeNum > 0 ? '$' + changeNum.toLocaleString('es-CO') : '$0 (Pago exacto)'}`;
+    } else {
+      changeInfo = `\n🔄 *Cambio a dar:* No especificado`;
+    }
+  }
   const detailInfo = [fullOrder.delivery_apartment ? `Apto: ${fullOrder.delivery_apartment}` : '', fullOrder.delivery_tower ? `Torre: ${fullOrder.delivery_tower}` : '', fullOrder.delivery_floor ? `Piso: ${fullOrder.delivery_floor}` : ''].filter(Boolean).join(' · ');
   const address = (fullOrder.address || 'No registrada').toString().trim();
   const barrio = (fullOrder.barrio || '').toString().trim();
@@ -119,7 +141,7 @@ ${itemsList || ' • Ver en factura física'}
 
 💰 *DATOS DE COBRO:*
 💵 *Total a cobrar:* ${totalFmt}
-💳 *Método de pago:* ${fullOrder.payment_method || 'Efectivo'}${changeInfo}
+💳 *Método de pago:* ${paymentLabel}${changeInfo}
 ${fullOrder.notes ? `📝 *Observaciones:* ${fullOrder.notes}\n` : ''}${fullOrder.external_delivery_notes ? `📌 *Observación logística:* ${fullOrder.external_delivery_notes}\n` : ''}━━━━━━━━━━━━━━━━━━
 ¡Conduce con precaución! 🛵💨`;
 }
