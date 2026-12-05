@@ -3422,7 +3422,15 @@ app.put('/api/pedidos/admin/orders/:id/edit', authenticateToken, requirePermissi
     const normalizedDeliveryType = (rawDt === 'tienda' || rawDt === 'recoger') ? 'recoger' : (rawDt === 'presencial' || rawDt === 'mostrador') ? 'presencial' : 'domicilio';
     const isDelivery = normalizedDeliveryType === 'domicilio';
     const settingsResult = await client.query('SELECT COALESCE(delivery_cost, 0)::integer AS delivery_cost FROM pedidos_app_settings WHERE id = 1');
-    const deliveryFee = isDelivery ? Math.max(0, Number(settingsResult.rows[0]?.delivery_cost || 0)) : 0;
+    const defaultDeliveryCost = Math.max(0, Number(settingsResult.rows[0]?.delivery_cost || 0));
+    const explicitFeeRaw = req.body.delivery_fee ?? customer.delivery_fee ?? customer.deliveryFee;
+    const hasExplicitFee = explicitFeeRaw !== undefined && explicitFeeRaw !== null && explicitFeeRaw !== '' && Number.isFinite(Number(explicitFeeRaw));
+    const existingDeliveryFee = String(currentOrder.delivery_type || '').toLowerCase().trim() === 'domicilio' && Number(currentOrder.delivery_fee) > 0
+      ? Math.round(Number(currentOrder.delivery_fee))
+      : defaultDeliveryCost;
+    const deliveryFee = isDelivery
+      ? (hasExplicitFee ? Math.max(0, Math.round(Number(explicitFeeRaw))) : existingDeliveryFee)
+      : 0;
 
     // Validación autoritativa y cálculo seguro de cupones / descuentos (edición administrativa)
     const rawCouponCode = String(req.body.coupon_code || customer.coupon_code || '').trim().toUpperCase();
@@ -3570,7 +3578,8 @@ app.put('/api/pedidos/admin/orders/:id/edit', authenticateToken, requirePermissi
            delivery_apartment = $19, delivery_tower = $20, delivery_floor = $21,
            delivery_fee = $22,
            crm_contact_id = $23,
-           change_required = $24
+           change_required = $24,
+           updated_at = NOW()
        WHERE id = $11 RETURNING *`,
       [
         cartStr, orderTotal, customer.name, formattedPhone, customer.address,
