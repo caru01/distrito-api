@@ -1123,6 +1123,18 @@ function parseColombiaTimestamp(value) {
 
 const ALLOWED_PAYMENT_METHODS = new Set(['efectivo', 'transferencia', 'compartido']);
 
+function parseCopCashAmount(val) {
+  if (val === undefined || val === null || val === '') return NaN;
+  if (typeof val === 'number') return Number.isFinite(val) ? Math.round(val) : NaN;
+  const str = String(val).trim();
+  if (!str) return NaN;
+  if (/^\$?\s*\d{1,3}([.,]\d{3})+$/.test(str)) {
+    return parseInt(str.replace(/\D/g, ''), 10);
+  }
+  const cleaned = str.replace(/[$\s]/g, '').replace(/[.,]\d{1,2}$/, '').replace(/\D/g, '');
+  return cleaned ? parseInt(cleaned, 10) : NaN;
+}
+
 function validateOrderPayment({ paymentMethod, cashAmount, cashSplit, transferSplit, orderTotal }) {
   if (paymentMethod === undefined || paymentMethod === null || String(paymentMethod).trim() === '') {
     return {
@@ -1140,7 +1152,7 @@ function validateOrderPayment({ paymentMethod, cashAmount, cashSplit, transferSp
   }
 
   if (method === 'efectivo') {
-    const cash = Number(cashAmount);
+    const cash = parseCopCashAmount(cashAmount);
     if (Number.isFinite(cash) && cash > 0 && cash < orderTotal) {
       return {
         isValid: false,
@@ -1645,8 +1657,9 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
         customer.reference || customer.deliveryReference || '',
         (() => {
           const rawCashAmt = customer.cashAmount ?? customer.cash_amount ?? req.body.cashAmount ?? req.body.cash_amount;
-          return paymentCheck.method === 'efectivo' && rawCashAmt !== undefined && rawCashAmt !== null && rawCashAmt !== '' && Number(rawCashAmt) >= orderTotal
-            ? Math.round(Number(rawCashAmt) - orderTotal)
+          const parsedCash = parseCopCashAmount(rawCashAmt);
+          return paymentCheck.method === 'efectivo' && Number.isFinite(parsedCash) && parsedCash >= orderTotal
+            ? Math.round(parsedCash - orderTotal)
             : null;
         })(),
         deliveryFee,
@@ -1714,9 +1727,9 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
       discount: validatedDiscount,
       coupon_code: appliedCoupon,
       total: orderTotal,
-      change_required: customer.paymentMethod === 'efectivo' && Number(customer.cashAmount) >= orderTotal
-        ? Math.round(Number(customer.cashAmount) - orderTotal)
-        : null,
+      change_required: rows[0].change_required ?? (customer.paymentMethod === 'efectivo' && parseCopCashAmount(customer.cashAmount) >= orderTotal
+        ? Math.round(parseCopCashAmount(customer.cashAmount) - orderTotal)
+        : null),
       tracking_token: issueTrackingToken(rows[0].id, JWT_SECRET),
     });
   } catch (error) {
@@ -3608,8 +3621,9 @@ app.put('/api/pedidos/admin/orders/:id/edit', authenticateToken, requirePermissi
         (() => {
           if (paymentCheck.method !== 'efectivo') return null;
           const rawCashAmt = customer.cashAmount ?? customer.cash_amount ?? req.body.cashAmount ?? req.body.cash_amount;
-          if (rawCashAmt !== undefined && rawCashAmt !== null && rawCashAmt !== '' && Number(rawCashAmt) >= orderTotal) {
-            return Math.round(Number(rawCashAmt) - orderTotal);
+          const parsedCash = parseCopCashAmount(rawCashAmt);
+          if (Number.isFinite(parsedCash) && parsedCash >= orderTotal) {
+            return Math.round(parsedCash - orderTotal);
           }
           return null;
         })(),
