@@ -310,6 +310,20 @@ function productForResponse(req, product) {
     const version = data.updated_at ? new Date(data.updated_at).getTime() : '';
     data.image = `${absoluteApiUrl(req, `/media/products/${data.id}`)}${version ? `?v=${version}` : ''}`;
   }
+  const priceNum = Math.max(0, Math.round(Number(data.price) || 0));
+  const origNum = data.original_price !== null && data.original_price !== undefined
+    ? Math.max(0, Math.round(Number(data.original_price) || 0))
+    : null;
+  const isDiscountActive = Boolean(data.has_discount) && origNum !== null && origNum > priceNum;
+  data.has_discount = isDiscountActive;
+  data.original_price = isDiscountActive ? origNum : null;
+  data.discount_type = ['percentage', 'amount', 'fixed_price'].includes(String(data.discount_type))
+    ? String(data.discount_type)
+    : 'percentage';
+  data.discount_value = isDiscountActive ? Number(data.discount_value || 0) : 0;
+  data.discount_percent = isDiscountActive && origNum > 0
+    ? Math.min(99, Math.max(1, Math.round(((origNum - priceNum) / origNum) * 100)))
+    : 0;
   return data;
 }
 
@@ -464,7 +478,7 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
   const products = new Map();
   if (standardIds.length > 0) {
     const { rows } = await client.query(
-      `SELECT id, title, price, category
+      `SELECT id, title, price, category, has_discount, original_price
        FROM pedidos_app_products
        WHERE id::text = ANY($1::text[]) AND ($2::boolean = FALSE OR status = 'Activo')`,
       [standardIds, activeOnly]
@@ -648,6 +662,9 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
       title: product.title,
       price: lineUnitPrice,
       base_price: Number(product.price),
+      original_price: product.has_discount && Number(product.original_price) > Number(product.price)
+        ? Number(product.original_price)
+        : null,
       category: product.category || 'General',
       quantity,
       notes: String(item.notes || item.observations || item.observaciones || '').trim().slice(0, 500),
@@ -3663,12 +3680,70 @@ app.delete('/api/pedidos/admin/orders/:id', authenticateToken, requirePermission
 });
 
 // ================= PRODUCTOS =================
+function resolveProductDiscountFields(body = {}) {
+  const wantDiscount = Boolean(body.has_discount);
+  const allowedTypes = new Set(['percentage', 'amount', 'fixed_price']);
+  const discountType = allowedTypes.has(String(body.discount_type || '').trim())
+    ? String(body.discount_type).trim()
+    : 'percentage';
+  const rawPrice = Math.max(0, Math.round(Number(body.price) || 0));
+  const rawOriginal = body.original_price !== undefined && body.original_price !== null && body.original_price !== ''
+    ? Math.max(0, Math.round(Number(body.original_price) || 0))
+    : rawPrice;
+  const rawVal = Math.max(0, Number(body.discount_value) || 0);
+
+  if (!wantDiscount || rawOriginal <= 0) {
+    return {
+      price: rawPrice,
+      has_discount: false,
+      original_price: null,
+      discount_type: 'percentage',
+      discount_value: 0,
+    };
+  }
+
+  let finalPrice = rawOriginal;
+  let cleanDiscountValue = rawVal;
+  if (discountType === 'percentage') {
+    const pct = Math.min(99, Math.max(0, rawVal));
+    cleanDiscountValue = Math.round(pct * 100) / 100;
+    finalPrice = Math.max(0, Math.round(rawOriginal * (1 - cleanDiscountValue / 100)));
+  } else if (discountType === 'amount') {
+    const amt = Math.min(rawOriginal, Math.round(rawVal));
+    cleanDiscountValue = amt;
+    finalPrice = Math.max(0, rawOriginal - amt);
+  } else if (discountType === 'fixed_price') {
+    const fp = rawVal > 0 ? Math.round(rawVal) : rawPrice;
+    cleanDiscountValue = fp;
+    finalPrice = Math.max(0, fp);
+  }
+
+  if (finalPrice >= rawOriginal) {
+    return {
+      price: rawOriginal,
+      has_discount: false,
+      original_price: null,
+      discount_type: discountType,
+      discount_value: 0,
+    };
+  }
+
+  return {
+    price: finalPrice,
+    has_discount: true,
+    original_price: rawOriginal,
+    discount_type: discountType,
+    discount_value: cleanDiscountValue,
+  };
+}
+
 // Obtener todos los productos admin
 app.get('/api/pedidos/admin/products', authenticateToken, requirePermission('Productos', 'ver'), async (req, res) => {
   try {
     if (!dbUrl) return res.json({ status: 'ok', products: [] });
     const { rows } = await pool.query(`
       SELECT id, title, description, price, category, status, is_active, is_featured,
+             has_discount, original_price, discount_type, discount_value,
              stock, barcode, track_stock, low_stock_threshold, inventory_unit, inventory_unit_cost,
              rating_sum, rating_count, created_at, updated_at, sort_order, adicionales_ids, units_count, image IS NOT NULL AS has_image
       FROM pedidos_app_products ORDER BY sort_order ASC, id DESC
@@ -3703,6 +3778,7 @@ app.put('/api/pedidos/admin/products/reorder', authenticateToken, requirePermiss
     } finally {
       client.release();
     }
+    invalidateInitCache();
     res.json({ status: 'ok', message: 'Productos reordenados exitosamente' });
   } catch (error) {
     console.error('Error reordering products:', error);
@@ -3718,19 +3794,22 @@ app.post('/api/pedidos/admin/products', authenticateToken, requirePermission('Pr
     if (!title?.trim() || !Number.isFinite(Number(price)) || Number(price) < 0) {
       return res.status(400).json({ error: 'Nombre y precio válido son obligatorios' });
     }
+    const pricing = resolveProductDiscountFields(req.body);
     const safeUnits = Math.max(0, parseInt(units_count, 10) || 1);
     const safeImage = await optimizeImageBuffer(image);
     const { rows } = await pool.query(
       `INSERT INTO pedidos_app_products
        (title, description, price, category, image, status, is_featured, stock, barcode,
-        track_stock, low_stock_threshold, inventory_unit, inventory_unit_cost, adicionales_ids, units_count, sort_order)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,
+        track_stock, low_stock_threshold, inventory_unit, inventory_unit_cost, adicionales_ids, units_count,
+        has_discount, original_price, discount_type, discount_value, sort_order)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
                COALESCE((SELECT MAX(sort_order) FROM pedidos_app_products WHERE category = $4), 0) + 1) RETURNING *`,
-      [title.trim(), description, Number(price), category, safeImage, status || 'Activo', Boolean(is_featured),
+      [title.trim(), description, pricing.price, category, safeImage, status || 'Activo', Boolean(is_featured),
         Number(stock) || 0, barcode?.trim() || null, Boolean(track_stock), Number(low_stock_threshold) || 5,
         inventory_unit || 'unidad', Number(inventory_unit_cost) || 0, Array.isArray(adicionales_ids) ? adicionales_ids : [],
-        safeUnits]
+        safeUnits, pricing.has_discount, pricing.original_price, pricing.discount_type, pricing.discount_value]
     );
+    invalidateInitCache();
     res.status(201).json({ status: 'ok', product: productForResponse(req, { ...rows[0], has_image: Boolean(rows[0].image) }) });
   } catch (error) {
     if (error.code === '23505') return res.status(409).json({ status: 'error', error: 'El código de barras ya está asignado' });
@@ -3742,8 +3821,9 @@ app.post('/api/pedidos/admin/products', authenticateToken, requirePermission('Pr
 app.put('/api/pedidos/admin/products/:id', authenticateToken, requirePermission('Productos', 'editar'), async (req, res) => {
   try {
     const { id } = req.params;
-    const { title, description, price, category, image, status, is_featured, stock,
+    const { title, description, category, image, status, is_featured, stock,
       barcode, track_stock, low_stock_threshold, inventory_unit, inventory_unit_cost, adicionales_ids, units_count } = req.body;
+    const pricing = resolveProductDiscountFields(req.body);
     const keepStoredImage = isManagedMediaUrl(image, 'products', id);
     const safeAdicionales = Array.isArray(adicionales_ids) ? adicionales_ids : [];
     const safeUnits = Math.max(0, parseInt(units_count, 10) || 1);
@@ -3753,23 +3833,28 @@ app.put('/api/pedidos/admin/products/:id', authenticateToken, requirePermission(
         `UPDATE pedidos_app_products
          SET title=$1, description=$2, price=$3, category=$4, status=$5,
              is_featured=$6, stock=$7, barcode=$8, track_stock=$9,
-             low_stock_threshold=$10, inventory_unit=$11, inventory_unit_cost=$12, adicionales_ids=$13, units_count=$14, updated_at=NOW()
-         WHERE id::text=$15 RETURNING *`,
-        [title, description, price, category, status, is_featured, Number(stock) || 0,
+             low_stock_threshold=$10, inventory_unit=$11, inventory_unit_cost=$12, adicionales_ids=$13, units_count=$14,
+             has_discount=$15, original_price=$16, discount_type=$17, discount_value=$18, updated_at=NOW()
+         WHERE id::text=$19 RETURNING *`,
+        [title, description, pricing.price, category, status, is_featured, Number(stock) || 0,
           barcode?.trim() || null, Boolean(track_stock), Number(low_stock_threshold) || 5,
-          inventory_unit || 'unidad', Number(inventory_unit_cost) || 0, safeAdicionales, safeUnits, id]
+          inventory_unit || 'unidad', Number(inventory_unit_cost) || 0, safeAdicionales, safeUnits,
+          pricing.has_discount, pricing.original_price, pricing.discount_type, pricing.discount_value, id]
       )
       : await pool.query(
         `UPDATE pedidos_app_products
          SET title=$1, description=$2, price=$3, category=$4, image=$5, status=$6,
              is_featured=$7, stock=$8, barcode=$9, track_stock=$10,
-             low_stock_threshold=$11, inventory_unit=$12, inventory_unit_cost=$13, adicionales_ids=$14, units_count=$15, updated_at=NOW()
-         WHERE id::text=$16 RETURNING *`,
-        [title, description, price, category, safeImage, status, is_featured, Number(stock) || 0,
+             low_stock_threshold=$11, inventory_unit=$12, inventory_unit_cost=$13, adicionales_ids=$14, units_count=$15,
+             has_discount=$16, original_price=$17, discount_type=$18, discount_value=$19, updated_at=NOW()
+         WHERE id::text=$20 RETURNING *`,
+        [title, description, pricing.price, category, safeImage, status, is_featured, Number(stock) || 0,
           barcode?.trim() || null, Boolean(track_stock), Number(low_stock_threshold) || 5,
-          inventory_unit || 'unidad', Number(inventory_unit_cost) || 0, safeAdicionales, safeUnits, id]
+          inventory_unit || 'unidad', Number(inventory_unit_cost) || 0, safeAdicionales, safeUnits,
+          pricing.has_discount, pricing.original_price, pricing.discount_type, pricing.discount_value, id]
       );
     if (!rows.length) return res.status(404).json({ status: 'error', error: 'Producto no encontrado' });
+    invalidateInitCache();
     res.json({ status: 'ok', product: productForResponse(req, { ...rows[0], has_image: Boolean(rows[0].image) }) });
   } catch (error) {
     if (error.code === '23505') return res.status(409).json({ status: 'error', error: 'El código de barras ya está asignado' });

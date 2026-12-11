@@ -109,6 +109,7 @@ async function getCatalogSnapshot(pool) {
       const [productsRes, categoriesRes, settingsRes, announcementsRes, salesMap, chefCfgRes, chefItemsRes] = await Promise.all([
         pool.query(`
           SELECT p.id, p.title, p.description, p.price, p.category, p.status, p.is_active, p.is_featured,
+                 p.has_discount, p.original_price, p.discount_type, p.discount_value,
                  p.stock, p.track_stock, p.low_stock_threshold, p.inventory_unit, p.barcode,
                  p.rating_sum, p.rating_count, p.created_at, p.updated_at, p.sort_order, p.adicionales_ids, p.units_count,
                  p.image IS NOT NULL AS has_image
