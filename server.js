@@ -46,6 +46,7 @@ const {
   buildRenderedInit,
   matchesIfNoneMatch,
   invalidateInitCache,
+  subscribeInitInvalidation,
   createInitInvalidationMiddleware,
   getInitCacheStats,
 } = require('./src/init-cache');
@@ -113,6 +114,7 @@ app.use(cors({
     return callback(new Error(`CORS: Origen no permitido: ${origin}`));
   },
   credentials: true,
+  exposedHeaders: ['ETag'],
 }));
 app.use(helmet({ crossOriginResourcePolicy: false }));
 app.use(compression());
@@ -1087,6 +1089,7 @@ app.get('/api/pedidos/init', async (req, res) => {
     });
 
     res.set('ETag', rendered.etag);
+    res.set('Access-Control-Expose-Headers', 'ETag');
     res.set('Cache-Control', 'private, no-cache');
 
     if (matchesIfNoneMatch(req.headers['if-none-match'], rendered.etag)) {
@@ -1108,6 +1111,48 @@ app.get('/api/pedidos/init', async (req, res) => {
     }
     sendInternalError(res, error, 'Fallo temporal al conectar con la base de datos');
   }
+});
+
+app.get('/api/pedidos/catalog/stream', (req, res) => {
+  res.status(200);
+  res.set({
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'Content-Encoding': 'identity',
+    'X-Accel-Buffering': 'no',
+  });
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  const initialPayload = JSON.stringify({
+    revision: getInitCacheStats().revision,
+    at: Date.now(),
+  });
+  try {
+    res.write(`event: connected\ndata: ${initialPayload}\n\n`);
+  } catch (_) {}
+
+  const unsubscribe = subscribeInitInvalidation((payload) => {
+    try {
+      res.write(`event: catalog_updated\ndata: ${JSON.stringify(payload)}\n\n`);
+    } catch (_) {}
+  });
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': heartbeat\n\n');
+    } catch (_) {}
+  }, 25_000);
+  if (typeof heartbeat.unref === 'function') {
+    heartbeat.unref();
+  }
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+  });
 });
 
 

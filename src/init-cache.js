@@ -23,6 +23,15 @@ const renderedCache = new Map();
 const MAX_RENDERED_ENTRIES = 16;
 
 let horariosInvalidator = null;
+const invalidationListeners = new Set();
+
+function subscribeInitInvalidation(listener) {
+  if (typeof listener !== 'function') return () => {};
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
 
 function registerHorariosInvalidator(fn) {
   if (typeof fn === 'function') {
@@ -47,6 +56,13 @@ function invalidateInitCache({ includeSales = false, includeHorarios = false } =
 
   if (includeHorarios && horariosInvalidator) {
     horariosInvalidator();
+  }
+
+  const eventPayload = { revision: snapshotRevision, at: Date.now() };
+  for (const listener of invalidationListeners) {
+    try {
+      listener(eventPayload);
+    } catch (_) {}
   }
 }
 
@@ -234,13 +250,17 @@ function buildRenderedInit({
   ) || announcementRow || null;
 
   let appBannerInterval = 4;
-  if (appBannersRows.length > 0) {
+  const settingsInterval = Number(snapshot.settingsRow?.app_banner_interval);
+  if (Number.isFinite(settingsInterval) && settingsInterval >= 2 && settingsInterval <= 30) {
+    appBannerInterval = Math.round(settingsInterval);
+  } else if (appBannersRows.length > 0) {
     const match = String(appBannersRows[0].popup_style || '').match(/interval_(\d+)/);
     if (match) appBannerInterval = Math.max(2, Math.min(30, parseInt(match[1], 10)));
   }
 
   const payload = {
     status: 'ok',
+    revision: snapshot.revision,
     products: snapshot.products.map((product) => productForResponse(req, { ...product })),
     categories: snapshot.categories,
     settings: settingsForResponse(req, snapshot.settingsRow),
@@ -248,7 +268,16 @@ function buildRenderedInit({
     appSplashAd: announcementForResponse(req, appSplashAdRow ? { ...appSplashAdRow } : null),
     promoCard: announcementForResponse(req, promoCardRow ? { ...promoCardRow } : null),
     promoCards: promoCardsRows.map((r) => announcementForResponse(req, { ...r })),
-    appBanners: appBannersRows.map((r) => announcementForResponse(req, { ...r })),
+    appBanners: appBannersRows.map((r) => {
+      const formatted = announcementForResponse(req, { ...r });
+      return formatted
+        ? {
+            ...formatted,
+            tag: formatted.cta_label || 'PROMO APP',
+            cta_link: formatted.cta_url || '',
+          }
+        : formatted;
+    }),
     appBannerInterval,
     chefConfig: snapshot.chefConfig || null,
     chefItems: snapshot.chefItems || [],
@@ -282,7 +311,7 @@ function buildRenderedInit({
 function createInitInvalidationMiddleware() {
   const ORDER_MUTATION_RE = /^\/(checkout|admin\/orders|delivery\/)/i;
   const HORARIO_MUTATION_RE = /^\/admin\/horarios/i;
-  const CATALOG_MUTATION_RE = /^\/(rate|admin\/(products|categories|product-stock|settings|announcement|announcements|app-splash-ad|app-banners|combos|inventory|inventory-purchases|inventory-adjustments))/i;
+  const CATALOG_MUTATION_RE = /^\/(rate|stories|admin\/(products|categories|product-stock|settings|announcement|announcements|app-splash-ad|app-banners|combos|inventory|inventory-purchases|inventory-adjustments|stories|modo-chef|trivia|coupons|app))/i;
 
   return function initInvalidationMiddleware(req, res, next) {
     if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
@@ -322,6 +351,7 @@ module.exports = {
   buildRenderedInit,
   matchesIfNoneMatch,
   invalidateInitCache,
+  subscribeInitInvalidation,
   registerHorariosInvalidator,
   createInitInvalidationMiddleware,
   getInitCacheStats,
