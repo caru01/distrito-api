@@ -4853,13 +4853,14 @@ app.post('/api/pedidos/admin/announcements', authenticateToken, requirePermissio
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const c = parsed.campaign;
   try {
+    const optimizedImage = await optimizeImageBuffer(c.image_url, { maxWidth: 1280, maxHeight: 800, quality: 82 });
     const { rows } = await pool.query(`
       INSERT INTO pedidos_app_announcements
         (title, image_url, body, cta_label, cta_url, starts_at, ends_at, display_frequency,
          campaign_type, popup_style, audience, priority, coupon_code, is_active, published_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,CASE WHEN $14 THEN NOW() ELSE NULL END)
       RETURNING *
-    `, [c.title, c.image_url, c.body, c.cta_label, c.cta_url, c.starts_at, c.ends_at,
+    `, [c.title, optimizedImage, c.body, c.cta_label, c.cta_url, c.starts_at, c.ends_at,
       c.display_frequency, c.campaign_type, c.popup_style, c.audience, c.priority, c.coupon_code, c.is_active]);
     res.status(201).json({ status: 'ok', announcement: announcementForResponse(req, { ...rows[0], has_image: Boolean(rows[0].image_url) }) });
   } catch (error) { sendInternalError(res, error); }
@@ -4872,7 +4873,9 @@ app.put('/api/pedidos/admin/announcements/:id', authenticateToken, requirePermis
   try {
     const existing = await pool.query('SELECT id, image_url FROM pedidos_app_announcements WHERE id = $1', [req.params.id]);
     if (!existing.rows.length) return res.status(404).json({ error: 'Campaña no encontrada' });
-    const imageUrl = isManagedMediaUrl(c.image_url, 'announcements', req.params.id) ? existing.rows[0].image_url : c.image_url;
+    const imageUrl = isManagedMediaUrl(c.image_url, 'announcements', req.params.id)
+      ? existing.rows[0].image_url
+      : await optimizeImageBuffer(c.image_url, { maxWidth: 1280, maxHeight: 800, quality: 82 });
     const { rows } = await pool.query(`
       UPDATE pedidos_app_announcements SET title=$1, image_url=$2, body=$3, cta_label=$4,
         cta_url=$5, starts_at=$6, ends_at=$7, display_frequency=$8, campaign_type=$9,
@@ -4925,7 +4928,9 @@ app.post('/api/pedidos/admin/app-splash-ad', authenticateToken, requirePermissio
     let resultRow;
     if (existing.length > 0) {
       const id = existing[0].id;
-      const keepImage = isManagedMediaUrl(image_url, 'announcements', id) ? existing[0].image_url : image_url;
+      const keepImage = isManagedMediaUrl(image_url, 'announcements', id)
+        ? existing[0].image_url
+        : await optimizeImageBuffer(image_url, { maxWidth: 1080, maxHeight: 1600, quality: 82 });
       const { rows } = await pool.query(`
         UPDATE pedidos_app_announcements
         SET title = $1, image_url = $2, is_active = $3, popup_style = $4,
@@ -4940,7 +4945,7 @@ app.post('/api/pedidos/admin/app-splash-ad', authenticateToken, requirePermissio
           (title, image_url, is_active, campaign_type, popup_style, audience, priority, cta_url, published_at)
         VALUES ($1, $2, $3, 'splash_ad', $4, 'all', 100, $5, NOW())
         RETURNING *
-      `, [title, image_url, is_active, popup_style, finalCta]);
+      `, [title, await optimizeImageBuffer(image_url, { maxWidth: 1080, maxHeight: 1600, quality: 82 }), is_active, popup_style, finalCta]);
       resultRow = rows[0];
     }
 
@@ -5017,13 +5022,14 @@ app.post('/api/pedidos/admin/app-banners', authenticateToken, requirePermission(
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const c = parsed.campaign;
   try {
+    const optimizedImage = await optimizeImageBuffer(c.image_url, { maxWidth: 1280, maxHeight: 800, quality: 82 });
     const { rows } = await pool.query(`
       INSERT INTO pedidos_app_announcements
         (title, image_url, body, cta_label, cta_url, starts_at, ends_at, display_frequency,
          campaign_type, popup_style, audience, priority, coupon_code, is_active, published_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,CASE WHEN $14 THEN NOW() ELSE NULL END)
       RETURNING *
-    `, [c.title, c.image_url, c.body, c.cta_label, c.cta_url, c.starts_at, c.ends_at,
+    `, [c.title, optimizedImage, c.body, c.cta_label, c.cta_url, c.starts_at, c.ends_at,
       c.display_frequency, 'banner', c.popup_style, 'all', c.priority, c.coupon_code, c.is_active]);
     res.status(201).json({ status: 'ok', banner: announcementForResponse(req, { ...rows[0], has_image: Boolean(rows[0].image_url) }) });
   } catch (error) { sendInternalError(res, error); }
