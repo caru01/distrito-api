@@ -152,6 +152,12 @@ const trackingLimiter = rateLimit({
   message: { error: 'Demasiadas consultas de seguimiento. Intente nuevamente en un minuto.' }
 });
 
+const publicActionLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { status: 'error', error: 'Demasiadas solicitudes seguidas. Intente nuevamente en unos minutos.' }
+});
+
 const ACCESS_TOKEN_TTL = '15m';
 const REFRESH_TOKEN_TTL = '7d';
 const MAX_DEVICE_SESSIONS = 3;
@@ -471,21 +477,53 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
     throw error;
   }
 
-  const standardIds = [...new Set(
-    rawCart
+  if (!Array.isArray(rawCart) || rawCart.length === 0 || rawCart.length > 60) {
+    const error = new Error(
+      Array.isArray(rawCart) && rawCart.length > 60
+        ? 'El carrito supera el máximo de 60 líneas por pedido.'
+        : 'El carrito está vacío.'
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const modifierIds = [];
+  const modifierTitles = [];
+  for (const item of rawCart) {
+    if (!item || isCustomBurgerItem(item)) continue;
+    const mods = Array.isArray(item.modifiers) ? item.modifiers : (Array.isArray(item.adiciones) ? item.adiciones : []);
+    for (const mod of mods) {
+      if (mod && typeof mod === 'object') {
+        if (mod.id) modifierIds.push(String(mod.id));
+        const t = String(mod.title || mod.name || '').trim().toLowerCase();
+        if (t) modifierTitles.push(t);
+      }
+    }
+  }
+
+  const standardIds = [...new Set([
+    ...rawCart
       .filter((item) => !isCustomBurgerItem(item))
       .map((item) => String(item.id || item.product_id || ''))
-      .filter(Boolean)
-  )];
+      .filter(Boolean),
+    ...modifierIds,
+  ])];
   const products = new Map();
-  if (standardIds.length > 0) {
+  const productsByLowerTitle = new Map();
+  if (standardIds.length > 0 || modifierTitles.length > 0) {
     const { rows } = await client.query(
       `SELECT id, title, price, category, has_discount, original_price
        FROM pedidos_app_products
-       WHERE id::text = ANY($1::text[]) AND ($2::boolean = FALSE OR status = 'Activo')`,
-      [standardIds, activeOnly]
+       WHERE (id::text = ANY($1::text[]) OR LOWER(TRIM(title)) = ANY($3::text[]))
+         AND ($2::boolean = FALSE OR status = 'Activo')`,
+      [standardIds, activeOnly, [...new Set(modifierTitles)]]
     );
-    rows.forEach((product) => products.set(String(product.id), product));
+    rows.forEach((product) => {
+      products.set(String(product.id), product);
+      if (product.title) {
+        productsByLowerTitle.set(String(product.title).trim().toLowerCase(), product);
+      }
+    });
   }
 
   // Check combos
@@ -636,20 +674,49 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
     }
 
     const rawModifiers = Array.isArray(item.modifiers) ? item.modifiers : (Array.isArray(item.adiciones) ? item.adiciones : []);
+    if (rawModifiers.length > 20) {
+      const error = new Error('Demasiados adicionales en un mismo producto.');
+      error.statusCode = 400;
+      throw error;
+    }
     let additionsTotal = 0;
     const validatedModifiers = [];
     for (const mod of rawModifiers) {
       if (!mod) continue;
       if (typeof mod === 'string') {
-        validatedModifiers.push({ title: mod, name: mod, price: 0, quantity: 1, total: 0 });
+        const cleanModText = mod.trim().slice(0, 120);
+        if (!cleanModText) continue;
+        const matchedByText = productsByLowerTitle.get(cleanModText.toLowerCase());
+        const unitPrice = matchedByText ? Math.max(0, Number(matchedByText.price || 0)) : 0;
+        additionsTotal += unitPrice;
+        validatedModifiers.push({
+          ...(matchedByText ? { id: String(matchedByText.id) } : {}),
+          title: matchedByText ? matchedByText.title : cleanModText,
+          name: matchedByText ? matchedByText.title : cleanModText,
+          price: unitPrice,
+          quantity: 1,
+          total: unitPrice,
+        });
       } else {
         const modQty = Math.max(1, Math.min(Number(mod.quantity || mod.qty || 1), 10));
-        const modPrice = Math.max(0, Number(mod.price || mod.unit_price || 0));
+        if (!Number.isFinite(modQty)) continue;
+        const modId = String(mod.id || '').trim();
+        const modTitle = String(mod.title || mod.name || '').trim().slice(0, 120);
+        const dbMod = (modId && products.get(modId)) || (modTitle && productsByLowerTitle.get(modTitle.toLowerCase())) || null;
+        if (activeOnly && !dbMod) {
+          const error = new Error('Uno de los adicionales seleccionados no está disponible.');
+          error.statusCode = 400;
+          throw error;
+        }
+        const modPrice = dbMod
+          ? Math.max(0, Number(dbMod.price || 0))
+          : Math.max(0, Number(mod.price || mod.unit_price || 0));
+        const resolvedTitle = dbMod ? dbMod.title : modTitle;
         additionsTotal += modPrice * modQty;
         validatedModifiers.push({
-          id: String(mod.id || ''),
-          title: String(mod.title || mod.name || ''),
-          name: String(mod.name || mod.title || ''),
+          id: dbMod ? String(dbMod.id) : modId,
+          title: resolvedTitle,
+          name: resolvedTitle,
           price: modPrice,
           quantity: modQty,
           total: modPrice * modQty,
@@ -1312,10 +1379,19 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
     const settingsResult = await client.query('SELECT COALESCE(delivery_cost, 0)::integer AS delivery_cost FROM pedidos_app_settings WHERE id = 1');
     const deliveryFee = isDelivery ? Math.max(0, Number(settingsResult.rows[0]?.delivery_cost || 0)) : 0;
 
+    // Format phone to always start with 57 (requerido antes de validar redención de cupones)
+    let formattedPhone = customer.phone ? String(customer.phone).replace(/\D/g, '') : null;
+    if (formattedPhone && formattedPhone.length === 10) {
+      formattedPhone = '57' + formattedPhone;
+    } else if (formattedPhone && formattedPhone.length > 10 && !formattedPhone.startsWith('57')) {
+      formattedPhone = '57' + formattedPhone;
+    }
+
     // Validación autoritativa y cálculo seguro de cupones / descuentos
     const rawCouponCode = String(req.body.coupon_code || customer.coupon_code || '').trim().toUpperCase();
     // NUNCA confiar en req.body.customer_account_id: resolver únicamente desde token/cookie verificado
     let verifiedCustomerAccount = null;
+    let isAdminOperatorToken = false;
     {
       const {
         deriveCustomerJwtSecret,
@@ -1324,14 +1400,19 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
         validateCsrfForCookieAuth,
       } = require('./src/customer-auth-security');
       const { token: custToken, source: custSource } = extractCustomerTokenFromRequest(req);
-      let isAdminOperatorToken = false;
       if (custToken && custSource === 'bearer') {
         if (process.env.ADMIN_TOKEN && custToken === process.env.ADMIN_TOKEN) {
           isAdminOperatorToken = true;
         } else {
           try {
             const adminPayload = jwt.verify(custToken, JWT_SECRET);
-            if (adminPayload && adminPayload.role && adminPayload.role !== 'customer' && adminPayload.type !== 'customer_access') {
+            if (
+              adminPayload &&
+              adminPayload.role &&
+              adminPayload.role !== 'customer' &&
+              !DELIVERY_ROLES.has(adminPayload.role) &&
+              adminPayload.type !== 'customer_access'
+            ) {
               isAdminOperatorToken = true;
             }
           } catch (adminErr) {
@@ -1490,18 +1571,19 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
                LIMIT 1`,
               [rawCouponCode]
             );
-            if (campRows.length > 0) {
+            if (campRows.length > 0 && isAdminOperatorToken && requestedDiscount > 0) {
               appliedCoupon = rawCouponCode;
               validatedDiscount = Math.min(normalized.total, requestedDiscount);
             }
           } catch (_) {}
         }
       }
-    } else if (requestedDiscount > 0) {
+    } else if (isAdminOperatorToken && requestedDiscount > 0) {
+      // Solo un operador administrativo autenticado puede otorgar descuentos manuales sin cupón
       validatedDiscount = Math.min(normalized.total + deliveryFee, requestedDiscount);
     }
 
-    const orderTotal = normalized.total + deliveryFee - validatedDiscount;
+    const orderTotal = normalized.total + deliveryFee - Math.min(normalized.total + deliveryFee, validatedDiscount);
 
     const rawPaymentMethod = customer.paymentMethod || customer.payment_method || req.body.payment_method;
     let resolvedCashSplit = customer.cash_split !== undefined ? customer.cash_split : (customer.cashSplit !== undefined ? customer.cashSplit : req.body.cash_split);
@@ -1528,33 +1610,17 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
       return res.status(400).json({ status: 'error', error: paymentCheck.error });
     }
 
-    let customDateStr = req.body.created_at || (customer && customer.created_at);
-    const customDate = parseColombiaTimestamp(customDateStr);
+    // Solo permitir fecha personalizada o estado distinto de 'Nuevo' a operadores administrativos autenticados
+    const customDateStr = isAdminOperatorToken ? (req.body.created_at || (customer && customer.created_at)) : null;
+    const customDate = customDateStr ? parseColombiaTimestamp(customDateStr) : null;
 
     if (customDate && await isDateClosed(customDate)) {
       return res.status(403).json({ error: 'El período contable para esta fecha ya está cerrado.' });
     }
 
-    // Format phone to always start with 57
-    let formattedPhone = customer.phone ? customer.phone.replace(/\D/g, '') : null;
-    if (formattedPhone && formattedPhone.length === 10) {
-      formattedPhone = '57' + formattedPhone;
-    } else if (formattedPhone && formattedPhone.length > 10 && !formattedPhone.startsWith('57')) {
-      formattedPhone = '57' + formattedPhone;
-    }
-
-    let finalStatus = req.body.status || 'Nuevo';
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-      const token = req.headers.authorization.split(' ')[1];
-      if (token !== process.env.ADMIN_TOKEN) {
-        try {
-          const jwt = require('jsonwebtoken');
-          const user = jwt.verify(token, process.env.JWT_SECRET);
-          if (user && user.role && !DELIVERY_ROLES.has(user.role) && ORDER_STATUSES.has(req.body.status)) {
-            finalStatus = req.body.status;
-          }
-        } catch (e) {}
-      }
+    let finalStatus = 'Nuevo';
+    if (isAdminOperatorToken && req.body.status && ORDER_STATUSES.has(req.body.status)) {
+      finalStatus = req.body.status;
     }
 
     const deliveryLocation = normalizeDeliveryLocation(customer);
@@ -1753,6 +1819,7 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
 
     if (appliedCoupon && rows.length > 0) {
       const cpnId = appliedCouponRecord ? appliedCouponRecord.id : null;
+      await client.query('SAVEPOINT sp_coupon_redemption');
       try {
         await client.query(`
           INSERT INTO appmobile_coupon_redemptions 
@@ -1766,7 +1833,9 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
           rows[0].id,
           validatedDiscount
         ]);
+        await client.query('RELEASE SAVEPOINT sp_coupon_redemption');
       } catch (redemptionErr) {
+        await client.query('ROLLBACK TO SAVEPOINT sp_coupon_redemption');
         console.error('Error registrando redención de cupón:', redemptionErr.message);
       }
     }
@@ -1955,14 +2024,25 @@ app.get('/api/pedidos/track/:id', trackingLimiter, async (req, res) => {
     let trackingPhone = req.query.phone;
     let trackingToken = req.query.token;
 
-    // Soporte para clientes autenticados en la App Móvil vía Bearer Token
-    if (!trackingPhone && !trackingToken && req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+    // Soporte para clientes autenticados en la App Móvil o Web vía Customer Access Token
+    if (!trackingPhone && !trackingToken) {
       try {
-        const cToken = req.headers.authorization.split(' ')[1];
-        const jwt = require('jsonwebtoken');
-        const decoded = jwt.verify(cToken, JWT_SECRET);
-        if (decoded && decoded.phone) {
-          trackingPhone = decoded.phone;
+        const {
+          deriveCustomerJwtSecret,
+          extractCustomerTokenFromRequest,
+          verifyCustomerAccessToken,
+        } = require('./src/customer-auth-security');
+        const { token: cToken } = extractCustomerTokenFromRequest(req);
+        if (cToken) {
+          const decoded = verifyCustomerAccessToken(cToken, deriveCustomerJwtSecret(JWT_SECRET));
+          if (decoded && decoded.phone) {
+            trackingPhone = decoded.phone;
+          } else if (decoded && decoded.id) {
+            const accRes = await pool.query('SELECT phone FROM appmobile_customer_accounts WHERE id = $1 LIMIT 1', [decoded.id]);
+            if (accRes.rows[0]?.phone) {
+              trackingPhone = accRes.rows[0].phone;
+            }
+          }
         }
       } catch (_) {}
     }
@@ -3610,7 +3690,7 @@ app.put('/api/pedidos/admin/orders/:id/edit', authenticateToken, requirePermissi
       validatedDiscount = Math.min(normalized.total + deliveryFee, requestedDiscount);
     }
 
-    const orderTotal = Math.max(0, normalized.total + deliveryFee - validatedDiscount);
+    const orderTotal = normalized.total + deliveryFee - Math.min(normalized.total + deliveryFee, validatedDiscount);
 
     const rawPaymentMethod = customer.paymentMethod || customer.payment_method || req.body.payment_method || currentOrder.payment_method;
     let resolvedCashSplit = customer.cash_split !== undefined ? customer.cash_split : (customer.cashSplit !== undefined ? customer.cashSplit : req.body.cash_split);
@@ -4678,9 +4758,10 @@ app.put('/api/pedidos/admin/purchases/:id', authenticateToken, requirePermission
 });
 
 // --- MÓDULO DE CALIFICACIONES ---
-app.post('/api/pedidos/rate', async (req, res) => {
-  const { product_id, rating } = req.body;
-  if (!product_id || !rating || rating < 1 || rating > 5) {
+app.post('/api/pedidos/rate', publicActionLimiter, async (req, res) => {
+  const { product_id, rating } = req.body || {};
+  const numericRating = Number(rating);
+  if (!product_id || typeof product_id !== 'string' || product_id.length > 64 || !Number.isInteger(numericRating) || numericRating < 1 || numericRating > 5) {
     return res.status(400).json({ status: 'error', error: 'Calificación inválida' });
   }
 
@@ -4689,7 +4770,7 @@ app.post('/api/pedidos/rate', async (req, res) => {
       `UPDATE pedidos_app_products 
        SET rating_sum = rating_sum + $1, rating_count = rating_count + 1 
        WHERE id = $2 RETURNING *`,
-      [rating, product_id]
+      [numericRating, product_id.trim()]
     );
 
     if (result.rows.length === 0) {
@@ -4703,17 +4784,22 @@ app.post('/api/pedidos/rate', async (req, res) => {
 });
 
 // --- MÓDULO DE ANUNCIOS Y PUSH ---
-app.post('/api/pedidos/push/subscribe', async (req, res) => {
+app.post('/api/pedidos/push/subscribe', publicActionLimiter, async (req, res) => {
   try {
-    const { subscription } = req.body;
-    if (!subscription || !subscription.endpoint) {
+    const { subscription } = req.body || {};
+    const endpoint = typeof subscription?.endpoint === 'string' ? subscription.endpoint.trim() : '';
+    if (!endpoint || !/^https:\/\//i.test(endpoint) || endpoint.length > 1024) {
       return res.status(400).json({ error: 'Suscripción inválida' });
+    }
+    const serialized = JSON.stringify(subscription);
+    if (serialized.length > 4096) {
+      return res.status(400).json({ error: 'Suscripción excede el tamaño permitido' });
     }
     await pool.query(
       `INSERT INTO pedidos_app_push_subscriptions (endpoint, subscription_json, audience, updated_at)
        VALUES ($1, $2, 'customer', NOW())
        ON CONFLICT (endpoint) DO UPDATE SET subscription_json = $2, audience = 'customer', user_id = NULL, updated_at = NOW()`,
-      [subscription.endpoint, JSON.stringify(subscription)]
+      [endpoint, serialized]
     );
     res.status(201).json({ status: 'ok' });
   } catch (err) {
