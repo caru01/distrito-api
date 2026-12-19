@@ -1,10 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { createWhatsAppClient } = require('../src/whatsapp-cloud');
 
-const moduleUrl = pathToFileURL(path.resolve(__dirname, '..', '..', 'distrito-shared', 'src', 'orderMessages.js')).href;
+const sharedMessagesPath = path.resolve(__dirname, '..', '..', 'distrito-shared', 'src', 'orderMessages.js');
+const webMessagesPath = path.resolve(__dirname, '..', '..', 'distrito-web', 'src', 'shared', 'orderMessages.js');
+const moduleUrl = pathToFileURL(sharedMessagesPath).href;
 
 test('WhatsApp conserva emojis y Unicode despues de codificar la URL', async () => {
   const { buildNewOrderWhatsAppMessage, createWhatsAppUrl } = await import(moduleUrl);
@@ -16,10 +19,11 @@ test('WhatsApp conserva emojis y Unicode despues de codificar la URL', async () 
       deliveryType: 'domicilio',
       address: 'Cra. 19 #13-1',
       barrio: 'La Elvira',
+      comment: 'Llamar al llegar',
       paymentMethod: 'Efectivo',
       cashAmount: 100000,
     },
-    items: [{ title: 'Combo Básico', quantity: 1, price: 30000 }],
+    items: [{ title: 'Combo Básico', quantity: 1, price: 30000, notes: 'Sin verduras' }],
     trackingUrl: 'https://www.distritobg.app/rastrear/257?c=9590',
     deliveryFee: 5000,
     total: 35000,
@@ -33,7 +37,13 @@ test('WhatsApp conserva emojis y Unicode despues de codificar la URL', async () 
   assert.match(message, /NUEVA ORDEN/);
   assert.match(message, /A Domicilio/);
   assert.match(message, /María José/);
+  assert.match(message, /Observación: Sin verduras/);
+  assert.match(message, /Notas \/ Observaciones:\* Llamar al llegar/);
   assert.doesNotMatch(message, /\uFFFD/);
+  assert.equal(
+    fs.readFileSync(webMessagesPath, 'utf8'),
+    fs.readFileSync(sharedMessagesPath, 'utf8')
+  );
 });
 
 test('WhatsApp elimina UTF-16 invalido antes de encodeURIComponent', async () => {

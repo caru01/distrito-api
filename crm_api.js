@@ -147,9 +147,14 @@ function formatCrmOrderWhatsAppSummary({
     const unitPrice = Number(it.price || 0);
     const sub = unitPrice * qty;
     lines.push(`• ${qty}x ${it.title || it.name || 'Producto'} — $${sub.toLocaleString('es-CO')}`);
-    if (it.notes) {
-      lines.push(`  ↳ _${it.notes}_`);
+    const itemObs = String(it.notes || it.observations || '').trim();
+    if (itemObs) {
+      lines.push(`  📝 _Observación: ${itemObs}_`);
     }
+  }
+  const generalOrderNotes = String(order.notes || customer.notes || customer.comment || customer.observations || '').trim();
+  if (generalOrderNotes) {
+    lines.push('', `📝 *Notas / Observaciones:* ${generalOrderNotes}`);
   }
   lines.push('');
   lines.push(`*Modalidad:* ${isDelivery ? '🛵 A Domicilio' : '🏪 Recoger en local'}`);

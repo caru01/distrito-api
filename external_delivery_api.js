@@ -683,11 +683,11 @@ module.exports = function registerExternalDeliveryApi(app, dependencies) {
         await client.query('ROLLBACK');
         return res.status(404).json({ error: 'Pedido de domicilio no encontrado' });
       }
-      if (!['Listo', 'Asignado externo', 'En camino'].includes(current.status)
-          || !['Pendiente', 'Asignado externo', 'En camino'].includes(current.delivery_status)) {
+      if (!['Listo', 'Asignado externo', 'Entregado al operador externo', 'En camino', 'Entregado', 'Completado'].includes(current.status)) {
         await client.query('ROLLBACK');
         return res.status(409).json({ error: 'El pedido no puede reasignarse en su estado actual' });
       }
+      const isAlreadyDelivered = ['Entregado', 'Completado'].includes(current.status);
       previousUserId = current.delivery_user_id;
       const providerType = companyResult.rows[0].integration_type === 'api' ? 'external_api' : 'external_manual';
       const cost = nonNegativeInteger(req.body.externalCost, Number(companyResult.rows[0].default_fee || 0));
@@ -698,25 +698,29 @@ module.exports = function registerExternalDeliveryApi(app, dependencies) {
         const dRow = await client.query('SELECT user_id FROM pedidos_app_delivery_company_drivers WHERE id=$1', [externalDriverId]);
         assignedDeliveryUserId = dRow.rows[0]?.user_id || null;
       }
+      const nextOrderStatus = isAlreadyDelivered ? current.status : 'En camino';
+      const nextDeliveryStatus = isAlreadyDelivered ? 'Entregado' : 'En camino';
       const updated = await client.query(`
         UPDATE pedidos_app_orders SET
-          status='En camino', delivery_status='En camino',
+          status=$13, delivery_status=$14,
           delivery_provider_type=$1, delivery_user_id=$12,
           external_delivery_company_id=$2, external_driver_name=$3,
           external_driver_phone=$4, external_vehicle_id=$5,
           external_delivery_cost=$6, external_delivery_notes=$7,
           external_eta_minutes=$8, external_provider_reference=$9,
           external_driver_id=$10,
-          external_assigned_at=NOW(), external_handed_off_at=NOW(),
-          delivery_accepted_at=NOW(), picked_up_at=NOW(), on_the_way_at=NOW(),
-          external_delivery_confirmed_at=NULL, external_delivery_confirmed_by=NULL,
-          external_delivery_confirmed_by_name=NULL, external_delivery_confirmation_notes=NULL,
+          external_assigned_at=COALESCE(external_assigned_at, NOW()),
+          external_handed_off_at=COALESCE(external_handed_off_at, NOW()),
+          delivery_accepted_at=COALESCE(delivery_accepted_at, NOW()),
+          picked_up_at=COALESCE(picked_up_at, NOW()),
+          on_the_way_at=COALESCE(on_the_way_at, NOW()),
           version=version+1, updated_at=NOW()
         WHERE id=$11 RETURNING *
       `, [
         providerType, companyId, cleanText(req.body.driverName, 160), cleanText(req.body.driverPhone, 30),
         cleanText(req.body.vehicleId, 80), cost, cleanText(req.body.notes, 3000), eta,
-        cleanText(req.body.providerReference, 160), externalDriverId, orderId, assignedDeliveryUserId
+        cleanText(req.body.providerReference, 160), externalDriverId, orderId, assignedDeliveryUserId,
+        nextOrderStatus, nextDeliveryStatus,
       ]);
       order = updated.rows[0];
       const eventType = previousUserId || current.external_delivery_company_id ? 'reassigned' : 'assigned_external';
@@ -753,24 +757,28 @@ module.exports = function registerExternalDeliveryApi(app, dependencies) {
       client.release();
     }
 
-    // Notificación automática por WhatsApp al mensajero de la empresa externa
+    // Notificación automática por WhatsApp al mensajero de la empresa externa (solo si el pedido sigue activo)
     let whatsappSent = false;
     let whatsappError = null;
+    let whatsappUrl = null;
+    const isFinishedOrder = ['Entregado', 'Completado', 'Cancelado'].includes(order?.status);
     let driverPhone = order?.external_driver_phone ? String(order.external_driver_phone).replace(/\D/g, '') : '';
     if (driverPhone.length === 10) driverPhone = '57' + driverPhone;
 
-    const driverMessage = order ? buildDriverDeliveryMessage(order) : '';
-    const isWindowOpen = await checkDriverWhatsAppWindow(pool, driverPhone);
-    const whatsappUrl = driverPhone ? `https://api.whatsapp.com/send/?phone=${driverPhone}&text=${encodeURIComponent(driverMessage)}` : null;
+    if (!isFinishedOrder) {
+      const driverMessage = order ? buildDriverDeliveryMessage(order) : '';
+      const isWindowOpen = await checkDriverWhatsAppWindow(pool, driverPhone);
+      whatsappUrl = driverPhone ? `https://api.whatsapp.com/send/?phone=${driverPhone}&text=${encodeURIComponent(driverMessage)}` : null;
 
-    if (driverPhone && isWindowOpen && whatsappClient) {
-      try {
-        await whatsappClient.sendText({ to: driverPhone, body: driverMessage });
-        whatsappSent = true;
-        console.log(`[external_delivery] Mensaje de entrega #${orderId} enviado por WhatsApp a mensajero externo (${driverPhone})`);
-      } catch (waErr) {
-        whatsappError = redactSensitiveText(waErr?.message || 'Error enviando WhatsApp');
-        console.error(`[external_delivery] Error enviando WhatsApp al mensajero (${driverPhone}):`, whatsappError);
+      if (driverPhone && isWindowOpen && whatsappClient) {
+        try {
+          await whatsappClient.sendText({ to: driverPhone, body: driverMessage });
+          whatsappSent = true;
+          console.log(`[external_delivery] Mensaje de entrega #${orderId} enviado por WhatsApp a mensajero externo (${driverPhone})`);
+        } catch (waErr) {
+          whatsappError = redactSensitiveText(waErr?.message || 'Error enviando WhatsApp');
+          console.error(`[external_delivery] Error enviando WhatsApp al mensajero (${driverPhone}):`, whatsappError);
+        }
       }
     }
 

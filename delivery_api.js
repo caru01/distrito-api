@@ -1118,10 +1118,13 @@ module.exports = function registerDeliveryApi(app, dependencies) {
         notes,
         allowReassign: Boolean(req.body.allowReassign || req.body.reassign),
       });
-      sendPush({ userId, title: 'Nuevo pedido asignado', body: `Tienes asignado el pedido #${orderId}`, url: `/pedidos/${orderId}` })
-        .catch((error) => console.error('Error enviando push de asignación:', redactSensitiveText(error?.message || error)));
+      const isHistoricalFinished = ['Entregado', 'Completado', 'Cancelado'].includes(result.order?.status);
+      if (!isHistoricalFinished) {
+        sendPush({ userId, title: 'Nuevo pedido asignado', body: `Tienes asignado el pedido #${orderId}`, url: `/pedidos/${orderId}` })
+          .catch((error) => console.error('Error enviando push de asignación:', redactSensitiveText(error?.message || error)));
+      }
 
-      // Notificación automática interna por WhatsApp al domiciliario (sin enlace externo a Google Maps)
+      // Notificación automática interna por WhatsApp al domiciliario (solo si el pedido sigue activo)
       let whatsappSent = false;
       let whatsappError = null;
       let driverPhone = '';
@@ -1129,37 +1132,39 @@ module.exports = function registerDeliveryApi(app, dependencies) {
       let fullOrder = null;
       let whatsappUrl = null;
 
-      try {
-        const { rows: orderRows } = await pool.query(`
-          SELECT o.*, u.name AS driver_first_name, u.last_name AS driver_last_name, u.phone AS driver_phone
-          FROM pedidos_app_orders o
-          LEFT JOIN pedidos_app_users u ON u.id = o.delivery_user_id
-          WHERE o.id = $1
-        `, [orderId]);
-        fullOrder = orderRows[0];
+      if (!isHistoricalFinished) {
+        try {
+          const { rows: orderRows } = await pool.query(`
+            SELECT o.*, u.name AS driver_first_name, u.last_name AS driver_last_name, u.phone AS driver_phone
+            FROM pedidos_app_orders o
+            LEFT JOIN pedidos_app_users u ON u.id = o.delivery_user_id
+            WHERE o.id = $1
+          `, [orderId]);
+          fullOrder = orderRows[0];
 
-        if (fullOrder) {
-          driverPhone = fullOrder.driver_phone ? String(fullOrder.driver_phone).replace(/\D/g, '') : '';
-          if (driverPhone.length === 10) driverPhone = '57' + driverPhone;
+          if (fullOrder) {
+            driverPhone = fullOrder.driver_phone ? String(fullOrder.driver_phone).replace(/\D/g, '') : '';
+            if (driverPhone.length === 10) driverPhone = '57' + driverPhone;
 
-          const driverMessage = buildDriverDeliveryMessage(fullOrder);
+            const driverMessage = buildDriverDeliveryMessage(fullOrder);
 
-          isWindowOpen = await checkDriverWhatsAppWindow(pool, driverPhone);
-          whatsappUrl = driverPhone ? `https://api.whatsapp.com/send/?phone=${driverPhone}&text=${encodeURIComponent(driverMessage)}` : null;
+            isWindowOpen = await checkDriverWhatsAppWindow(pool, driverPhone);
+            whatsappUrl = driverPhone ? `https://api.whatsapp.com/send/?phone=${driverPhone}&text=${encodeURIComponent(driverMessage)}` : null;
 
-          if (isWindowOpen && whatsappClient) {
-            try {
-              await whatsappClient.sendText({ to: driverPhone, body: driverMessage });
-              whatsappSent = true;
-              console.log(`[delivery] Mensaje de entrega #${orderId} enviado automáticamente por WhatsApp al domiciliario (${driverPhone})`);
-            } catch (waErr) {
-              whatsappError = redactSensitiveText(waErr?.message || 'Error enviando WhatsApp');
-              console.error(`[delivery] Error enviando WhatsApp al domiciliario (${driverPhone}):`, whatsappError);
+            if (isWindowOpen && whatsappClient) {
+              try {
+                await whatsappClient.sendText({ to: driverPhone, body: driverMessage });
+                whatsappSent = true;
+                console.log(`[delivery] Mensaje de entrega #${orderId} enviado automáticamente por WhatsApp al domiciliario (${driverPhone})`);
+              } catch (waErr) {
+                whatsappError = redactSensitiveText(waErr?.message || 'Error enviando WhatsApp');
+                console.error(`[delivery] Error enviando WhatsApp al domiciliario (${driverPhone}):`, whatsappError);
+              }
             }
           }
+        } catch (genErr) {
+          console.error('[delivery] Error preparando mensaje de WhatsApp para el domiciliario:', redactSensitiveText(genErr?.message || genErr));
         }
-      } catch (genErr) {
-        console.error('[delivery] Error preparando mensaje de WhatsApp para el domiciliario:', redactSensitiveText(genErr?.message || genErr));
       }
 
       res.json({

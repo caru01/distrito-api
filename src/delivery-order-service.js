@@ -418,27 +418,34 @@ class DeliveryOrderService {
     }, async (client) => {
       const profile = await this.lockProfile(client, driverId);
       // Asignación directa desde administración: no exigir app activa ni GPS en vivo
-      if (profile) {
+      const { rows: currentRows } = await client.query('SELECT * FROM pedidos_app_orders WHERE id=$1 FOR UPDATE', [orderId]);
+      const current = currentRows[0];
+      const allowedStatuses = allowReassign
+        ? ['Listo', 'Asignado externo', 'Entregado al operador externo', 'En camino', 'Entregado', 'Completado']
+        : ['Listo'];
+      if (!current || !allowedStatuses.includes(current.status)
+          || String(current.delivery_type || '').toLowerCase() !== 'domicilio') {
+        throw domainError('ORDER_ALREADY_TAKEN', 'El pedido ya no está disponible para asignación.', 409);
+      }
+      const isAlreadyDelivered = ['Entregado', 'Completado'].includes(current.status);
+      const isInTransit = current.status === 'En camino';
+      if (profile && !isAlreadyDelivered) {
         await client.query(`
           UPDATE pedidos_app_delivery_profiles
           SET shift_active = true, availability_status = 'Ocupado', updated_at = NOW()
           WHERE user_id = $1
         `, [driverId]);
       }
-      const { rows: currentRows } = await client.query('SELECT * FROM pedidos_app_orders WHERE id=$1 FOR UPDATE', [orderId]);
-      const current = currentRows[0];
-      if (!current || !['Listo'].includes(current.status)
-          || String(current.delivery_type || '').toLowerCase() !== 'domicilio') {
-        throw domainError('ORDER_ALREADY_TAKEN', 'El pedido ya no está disponible para asignación.', 409);
-      }
-      if (current.delivery_status !== 'Pendiente' && !allowReassign && Number(current.delivery_user_id) !== Number(driverId)) {
+      if (!isAlreadyDelivered && current.delivery_status !== 'Pendiente' && !allowReassign && Number(current.delivery_user_id) !== Number(driverId)) {
         throw domainError('ORDER_ALREADY_TAKEN', 'El pedido ya fue aceptado por otro domiciliario.', 409);
       }
-      const committed = await this.committedCount(client, driverId);
-      const addsCommitment = Number(current.delivery_user_id || 0) !== Number(driverId);
-      const capacity = Math.max(10, Number(profile?.max_active_orders || 1));
-      if (committed + (addsCommitment ? 1 : 0) > capacity) {
-        throw domainError('DRIVER_AT_CAPACITY', `El domiciliario alcanzó su capacidad de ${capacity} pedido(s).`, 409, { capacity, committed });
+      if (!isAlreadyDelivered) {
+        const committed = await this.committedCount(client, driverId);
+        const addsCommitment = Number(current.delivery_user_id || 0) !== Number(driverId);
+        const capacity = Math.max(10, Number(profile?.max_active_orders || 1));
+        if (committed + (addsCommitment ? 1 : 0) > capacity) {
+          throw domainError('DRIVER_AT_CAPACITY', `El domiciliario alcanzó su capacidad de ${capacity} pedido(s).`, 409, { capacity, committed });
+        }
       }
 
       const { rows: driverUserRows } = await client.query('SELECT external_company_id, external_driver_id FROM pedidos_app_users WHERE id=$1', [driverId]);
@@ -464,30 +471,30 @@ class DeliveryOrderService {
       }
 
       const previousUserId = current.delivery_user_id;
+      const targetOrderStatus = isAlreadyDelivered ? current.status : (isInTransit ? 'En camino' : 'Listo');
+      const targetDeliveryStatus = isAlreadyDelivered
+        ? 'Entregado'
+        : (isInTransit ? 'En camino' : (extCompanyId ? 'Pendiente' : 'Aceptado'));
       const { rows } = await client.query(`
         UPDATE pedidos_app_orders
         SET delivery_user_id=$1,
             delivery_provider_type=CASE WHEN $3::int IS NOT NULL THEN 'external_manual' ELSE 'own' END,
-            delivery_status=CASE WHEN $3::int IS NOT NULL THEN 'Pendiente' ELSE 'Aceptado' END,
-            status='Listo',
+            delivery_status=$11,
+            status=$12,
             external_delivery_company_id=$3,
             external_driver_id=$4,
             external_driver_name=$5,
             external_driver_phone=$6,
             external_vehicle_id=$7,
             external_delivery_cost=$8,
-            external_assigned_at=CASE WHEN $3::int IS NOT NULL THEN NOW() ELSE NULL END,
-            delivery_accepted_at=CASE WHEN $3::int IS NULL THEN NOW() ELSE NULL END,
-            picked_up_at=NULL,
-            on_the_way_at=NULL,
+            external_assigned_at=CASE WHEN $3::int IS NOT NULL THEN COALESCE(external_assigned_at, NOW()) ELSE NULL END,
+            delivery_accepted_at=CASE WHEN $3::int IS NULL THEN COALESCE(delivery_accepted_at, NOW()) ELSE delivery_accepted_at END,
             external_delivery_notes=COALESCE($9, external_delivery_notes),
-            external_eta_minutes=NULL, external_provider_reference=NULL,
-            external_handed_off_at=NULL, accepted_by_device_id=NULL,
             version=version+1, updated_at=NOW()
-        WHERE id=$2 AND status='Listo' AND (delivery_status='Pendiente' OR $10 = TRUE)
+        WHERE id=$2 AND (status='Listo' OR $10 = TRUE)
           AND (delivery_user_id IS NULL OR delivery_user_id=$1 OR $10 = TRUE)
         RETURNING *
-      `, [driverId, orderId, extCompanyId, extDriverId, extDriverName, extDriverPhone, extVehicleId, extDeliveryCost, notes || null, Boolean(allowReassign)]);
+      `, [driverId, orderId, extCompanyId, extDriverId, extDriverName, extDriverPhone, extVehicleId, extDeliveryCost, notes || null, Boolean(allowReassign), targetDeliveryStatus, targetOrderStatus]);
       if (!rows.length) throw domainError('ORDER_ALREADY_TAKEN', 'El pedido ya no está disponible para asignación.', 409);
       await client.query(`
         INSERT INTO pedidos_app_delivery_events

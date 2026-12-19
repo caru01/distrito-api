@@ -459,11 +459,18 @@ module.exports = function registerPrintAgentApi(app, { pool, authenticateToken, 
     try {
       const token = domain.generateAgentToken();
       const agent = await withTransaction(async (client) => {
+        // Revocar agentes antiguos que ya no son el activo o que quedaron huérfanos con el mismo nombre
+        await client.query(`
+          UPDATE pedidos_app_print_agents
+          SET revoked_at = NOW(), revoked_by = $2
+          WHERE revoked_at IS NULL AND (name = $1 OR id = (SELECT print_agent_id FROM pedidos_app_settings WHERE id = 1))
+        `, [name, req.user?.id || null]);
+
         const { rows } = await client.query(`
           INSERT INTO pedidos_app_print_agents (name, token_hash, token_prefix, created_by)
           VALUES ($1, $2, $3, $4) RETURNING *
         `, [name, domain.hashToken(token), token.slice(0, 12), req.user?.id || null]);
-        await client.query('UPDATE pedidos_app_settings SET print_agent_id = COALESCE(print_agent_id, $1), updated_at = NOW() WHERE id = 1', [rows[0].id]);
+        await client.query('UPDATE pedidos_app_settings SET print_agent_id = $1, updated_at = NOW() WHERE id = 1', [rows[0].id]);
         return rows[0];
       });
       // El token se entrega UNA sola vez. En la base de datos solo queda su hash.

@@ -528,7 +528,7 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
 
   // Check combos
   const comboMap = new Map();
-  const allProductIds = new Set(standardIds);
+  const allProductIds = new Set([...standardIds, ...products.keys()]);
   if (standardIds.length > 0) {
     const { rows: comboRows } = await client.query(
       `SELECT cc.combo_product_id, cc.component_product_id, cc.quantity AS component_qty, p.title AS component_title
@@ -588,7 +588,12 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
   const cart = rawCart.map((item) => {
     const quantity = Number(item.quantity || item.qty || 1);
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
-      const error = new Error('El carrito contiene un producto o cantidad inválida.');
+      const itemLabel = String(item.title || item.name || '').trim();
+      const error = new Error(
+        itemLabel
+          ? `La cantidad seleccionada para "${itemLabel}" no es válida (máximo 50 unidades).`
+          : 'El carrito contiene un producto o cantidad inválida.'
+      );
       error.statusCode = 400;
       throw error;
     }
@@ -668,7 +673,12 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
     const id = String(item.id || item.product_id || '');
     const product = products.get(id);
     if (!product) {
-      const error = new Error('El carrito contiene un producto o cantidad inválida.');
+      const itemLabel = String(item.title || item.name || '').trim();
+      const error = new Error(
+        itemLabel
+          ? `El producto "${itemLabel}" ya no está disponible en este momento. Por favor retíralo de tu carrito para continuar.`
+          : 'El carrito contiene un producto o cantidad inválida.'
+      );
       error.statusCode = 400;
       throw error;
     }
@@ -787,24 +797,50 @@ async function normalizeOrderCart(client, rawCart, { activeOnly = true } = {}) {
       }
     }
 
-    // Deduct modifiers / adiciones if present
-    if (modifierRows.length > 0 && Array.isArray(item.modifiers) && item.modifiers.length > 0) {
+    // Deduct modifiers / adiciones if present (explicit modifier_recipes OR automatic fallback to Adicionales product recipe)
+    if (Array.isArray(item.modifiers) && item.modifiers.length > 0) {
       for (const mod of item.modifiers) {
-        const modName = (typeof mod === 'string' ? mod : (mod.name || mod.title || '')).toLowerCase().trim();
-        const matches = modifierRows.filter(m => m.modifier_name.toLowerCase().trim() === modName);
-        for (const m of matches) {
-          if (m.track_stock) {
-            expandedDeductions.push({
-              parent_product_id: String(item.id),
-              parent_title: `${item.title} (+${m.modifier_name})`,
-              component_product_id: null,
-              inventory_id: String(m.inventory_id),
-              inventory_title: m.inventory_title,
-              quantity: item.quantity * Number(m.modifier_qty),
-              current_average_cost: Number(m.average_cost) || 0,
-              is_combo: false,
-              is_modifier: true,
-            });
+        const modQty = Math.max(1, Number(typeof mod === 'object' && mod ? (mod.quantity || mod.qty || 1) : 1) || 1);
+        const modName = (typeof mod === 'string' ? mod : (mod?.name || mod?.title || '')).toLowerCase().trim();
+        const modLabel = (typeof mod === 'string' ? mod : (mod?.name || mod?.title || 'Adición')).trim();
+        const explicitMatches = modifierRows.filter(m => m.modifier_name.toLowerCase().trim() === modName);
+        if (explicitMatches.length > 0) {
+          for (const m of explicitMatches) {
+            if (m.track_stock) {
+              expandedDeductions.push({
+                parent_product_id: String(item.id),
+                parent_title: `${item.title} (+${m.modifier_name})`,
+                component_product_id: null,
+                inventory_id: String(m.inventory_id),
+                inventory_title: m.inventory_title,
+                quantity: item.quantity * modQty * Number(m.modifier_qty),
+                current_average_cost: Number(m.average_cost) || 0,
+                is_combo: false,
+                is_modifier: true,
+              });
+            }
+          }
+        } else {
+          const modProduct = (typeof mod === 'object' && mod?.id && products.get(String(mod.id)))
+            || (modName && productsByLowerTitle.get(modName))
+            || null;
+          const fallbackRecipes = modProduct ? recipeMap.get(String(modProduct.id)) : null;
+          if (fallbackRecipes && fallbackRecipes.length > 0) {
+            for (const recipe of fallbackRecipes) {
+              if (recipe.track_stock) {
+                expandedDeductions.push({
+                  parent_product_id: String(item.id),
+                  parent_title: `${item.title} (+${modProduct.title || modLabel})`,
+                  component_product_id: String(modProduct.id),
+                  inventory_id: String(recipe.inventory_id),
+                  inventory_title: recipe.inventory_title,
+                  quantity: item.quantity * modQty * Number(recipe.recipe_qty),
+                  current_average_cost: Number(recipe.average_cost) || 0,
+                  is_combo: false,
+                  is_modifier: true,
+                });
+              }
+            }
           }
         }
       }
@@ -1376,8 +1412,15 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
     const rawDeliveryType = String(customer.deliveryType || req.body.delivery_type || req.body.deliveryType || 'domicilio').toLowerCase().trim();
     const normalizedDeliveryType = (rawDeliveryType === 'tienda' || rawDeliveryType === 'recoger') ? 'recoger' : (rawDeliveryType === 'presencial' || rawDeliveryType === 'mostrador') ? 'presencial' : 'domicilio';
     const isDelivery = normalizedDeliveryType === 'domicilio';
-    const settingsResult = await client.query('SELECT COALESCE(delivery_cost, 0)::integer AS delivery_cost FROM pedidos_app_settings WHERE id = 1');
-    const deliveryFee = isDelivery ? Math.max(0, Number(settingsResult.rows[0]?.delivery_cost || 0)) : 0;
+    const settingsResult = await client.query(`
+      SELECT COALESCE(delivery_cost, 0)::integer AS delivery_cost,
+             COALESCE(min_order, 0)::integer AS min_order,
+             COALESCE(payment_efectivo, true) AS payment_efectivo,
+             COALESCE(payment_transferencia, true) AS payment_transferencia
+      FROM pedidos_app_settings WHERE id = 1
+    `);
+    const storeCheckoutSettings = settingsResult.rows[0] || {};
+    const deliveryFee = isDelivery ? Math.max(0, Number(storeCheckoutSettings.delivery_cost || 0)) : 0;
 
     // Format phone to always start with 57 (requerido antes de validar redención de cupones)
     let formattedPhone = customer.phone ? String(customer.phone).replace(/\D/g, '') : null;
@@ -1585,7 +1628,26 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
 
     const orderTotal = normalized.total + deliveryFee - Math.min(normalized.total + deliveryFee, validatedDiscount);
 
+    if (!isAdminOperatorToken && isDelivery) {
+      const minOrderRequired = Math.max(0, Number(storeCheckoutSettings.min_order || 0));
+      if (minOrderRequired > 0 && normalized.total < minOrderRequired) {
+        return res.status(400).json({
+          status: 'error',
+          error: `El pedido mínimo para domicilio es de $${minOrderRequired.toLocaleString('es-CO')}.`,
+        });
+      }
+    }
+
     const rawPaymentMethod = customer.paymentMethod || customer.payment_method || req.body.payment_method;
+    if (!isAdminOperatorToken) {
+      const normalizedPayKey = String(rawPaymentMethod || '').trim().toLowerCase();
+      if (normalizedPayKey === 'efectivo' && storeCheckoutSettings.payment_efectivo === false) {
+        return res.status(400).json({ status: 'error', error: 'El pago en efectivo no está habilitado en este momento.' });
+      }
+      if ((normalizedPayKey === 'transferencia' || normalizedPayKey === 'llave' || normalizedPayKey === 'bre-b') && storeCheckoutSettings.payment_transferencia === false) {
+        return res.status(400).json({ status: 'error', error: 'El pago por Llave Bre-B / Transferencia no está habilitado en este momento.' });
+      }
+    }
     let resolvedCashSplit = customer.cash_split !== undefined ? customer.cash_split : (customer.cashSplit !== undefined ? customer.cashSplit : req.body.cash_split);
     let resolvedTransferSplit = customer.transfer_split !== undefined ? customer.transfer_split : (customer.transferSplit !== undefined ? customer.transferSplit : req.body.transfer_split);
 
@@ -1760,6 +1822,18 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
       return 'Web';
     })();
 
+    const { smartTitleCase: fmtTitle, smartAddressCase: fmtAddr, smartSentenceCase: fmtSent } = require('./src/text-format');
+    const cleanCustomerName = fmtTitle(customer.name);
+    const cleanAddress = fmtAddr(customer.address || '');
+    const cleanBarrio = fmtTitle(customer.barrio || '');
+    const rawOrderNote = String(customer.notes || customer.comment || '');
+    const splitSuffixMatch = rawOrderNote.match(/(\(Pago Compartido:[^)]*\))/i);
+    const cleanBaseNote = fmtSent(rawOrderNote.replace(/\(Pago Compartido:[^)]*\)/gi, '').trim());
+    const cleanNotes = splitSuffixMatch
+      ? (cleanBaseNote ? `${cleanBaseNote}\n${splitSuffixMatch[1]}` : splitSuffixMatch[1])
+      : cleanBaseNote;
+    const cleanReference = fmtSent(customer.reference || customer.deliveryReference || '');
+
     const { rows } = await client.query(
       `INSERT INTO pedidos_app_orders 
        (customer_name, customer_phone, address, barrio, delivery_type, payment_method, total, cart_json, source, notes, voucher_reference, created_at,
@@ -1770,19 +1844,19 @@ app.post('/api/pedidos/checkout', checkoutLimiter, async (req, res) => {
          $15, $13, $14, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
        RETURNING id`,
       [
-        customer.name,
+        cleanCustomerName,
         formattedPhone,
-        customer.address || '',
-        customer.barrio || '',
+        cleanAddress,
+        cleanBarrio,
         normalizedDeliveryType,
         paymentCheck.method,
         orderTotal,
         JSON.stringify(normalized.cart),
         resolvedOrderSource,
-        customer.notes || customer.comment || '',
+        cleanNotes,
         customer.voucher_reference || '',
         customDate,
-        customer.reference || customer.deliveryReference || '',
+        cleanReference,
         (() => {
           const rawCashAmt = customer.cashAmount ?? customer.cash_amount ?? req.body.cashAmount ?? req.body.cash_amount;
           const parsedCash = parseCopCashAmount(rawCashAmt);
@@ -3249,12 +3323,7 @@ app.get('/api/pedidos/admin/stats/live', authenticateToken, requirePermission('P
   }
 });
 
-app.get('/api/pedidos/admin/orders', authenticateToken, requirePermission('Pedidos', 'ver'), async (req, res) => {
-  try {
-    if (!dbUrl) return res.json({ status: 'ok', orders: [] });
-    const requestedLimit = Number.parseInt(req.query.limit, 10) || 300;
-    const limit = Math.min(Math.max(requestedLimit, 1), 500);
-    const { rows } = await pool.query(`
+const ADMIN_ORDER_SELECT_SQL = `
       SELECT o.id, o.customer_name, o.customer_phone, o.address, o.barrio, o.delivery_type,
              o.payment_method, o.total, o.status, o.source, o.notes, o.cart_json,
              o.voucher_reference, o.created_at, o.updated_at, o.delivered_at,
@@ -3268,21 +3337,64 @@ app.get('/api/pedidos/admin/orders', authenticateToken, requirePermission('Pedid
              o.external_delivery_cost, o.external_delivery_notes, o.external_eta_minutes,
              o.external_assigned_at, o.external_handed_off_at, o.external_delivery_confirmed_at,
              o.external_delivery_confirmed_by_name, o.external_delivery_confirmation_notes,
-             o.external_provider_reference,
+             o.external_provider_reference, o.version,
              o.crm_contact_id,
              crm.bsuid AS crm_bsuid,
              crm.username AS crm_username,
              TRIM(CONCAT(u.name, ' ', u.last_name)) AS delivery_driver_name,
              u.phone AS delivery_driver_phone,
              dc.name AS external_company_name,
-             (o.delivery_fee - o.external_delivery_cost) AS logistics_margin
+             (COALESCE(o.delivery_fee, 0) - COALESCE(o.external_delivery_cost, 0)) AS logistics_margin
       FROM pedidos_app_orders o
       LEFT JOIN pedidos_app_crm_contacts crm ON crm.id = o.crm_contact_id
       LEFT JOIN pedidos_app_users u ON u.id = o.delivery_user_id
       LEFT JOIN pedidos_app_delivery_companies dc ON dc.id = o.external_delivery_company_id
+`;
+
+app.get('/api/pedidos/admin/orders', authenticateToken, requirePermission('Pedidos', 'ver'), async (req, res) => {
+  try {
+    if (!dbUrl) return res.json({ status: 'ok', orders: [] });
+    const dateParam = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date.trim())
+      ? req.query.date.trim()
+      : null;
+    const fromParam = typeof req.query.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from.trim())
+      ? req.query.from.trim()
+      : null;
+    const toParam = typeof req.query.to === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to.trim())
+      ? req.query.to.trim()
+      : null;
+
+    const whereClauses = [];
+    const params = [];
+
+    if (fromParam || toParam) {
+      if (fromParam) {
+        params.push(fromParam);
+        whereClauses.push(`(o.created_at AT TIME ZONE 'America/Bogota')::date >= $${params.length}::date`);
+      }
+      if (toParam) {
+        params.push(toParam);
+        whereClauses.push(`(o.created_at AT TIME ZONE 'America/Bogota')::date <= $${params.length}::date`);
+      }
+    } else if (dateParam) {
+      params.push(dateParam);
+      whereClauses.push(`(o.created_at AT TIME ZONE 'America/Bogota')::date = $${params.length}::date`);
+    }
+
+    const hasDateFilter = whereClauses.length > 0;
+    const defaultLimit = hasDateFilter ? 1000 : 300;
+    const maxLimit = hasDateFilter ? 2000 : 500;
+    const requestedLimit = Number.parseInt(req.query.limit, 10) || defaultLimit;
+    const limit = Math.min(Math.max(requestedLimit, 1), maxLimit);
+    params.push(limit);
+
+    const whereSql = hasDateFilter ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    const { rows } = await pool.query(`
+      ${ADMIN_ORDER_SELECT_SQL}
+      ${whereSql}
       ORDER BY o.created_at DESC
-      LIMIT $1
-    `, [limit]);
+      LIMIT $${params.length}
+    `, params);
     res.json({ status: 'ok', orders: rows });
   } catch (error) {
     console.error('Error fetching orders:', error);
@@ -3536,6 +3648,268 @@ app.put('/api/pedidos/admin/orders/:id', authenticateToken, requirePermission('P
     }
   } catch (error) {
     return sendInternalError(res, error, 'No fue posible actualizar el pedido.', { component: 'orders' });
+  }
+});
+
+// Ajuste rápido contable y logístico (pago, comprobante, domicilio, repartidor/empresa y notas sin alterar inventario)
+app.patch('/api/pedidos/admin/orders/:id/quick-adjust', authenticateToken, requirePermission('Pedidos', 'editar'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const orderId = Number(req.params.id);
+    if (!Number.isInteger(orderId) || orderId < 1) {
+      return res.status(400).json({ status: 'error', error: 'Identificador de pedido inválido' });
+    }
+
+    await client.query('BEGIN');
+    const { rows: currentRows } = await client.query(
+      'SELECT * FROM pedidos_app_orders WHERE id = $1 FOR UPDATE',
+      [orderId]
+    );
+    if (!currentRows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', error: 'Pedido no encontrado' });
+    }
+    const current = currentRows[0];
+
+    if (current.created_at && await isDateClosed(new Date(current.created_at))) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', error: 'El período contable de este pedido ya fue cerrado.' });
+    }
+
+    // 1. Tipo de entrega y tarifa de domicilio (recalcula total conservando intacto el neto de productos)
+    const netProducts = Math.max(0, Math.round(Number(current.total || 0) - Number(current.delivery_fee || 0)));
+    let nextDeliveryType = current.delivery_type || 'domicilio';
+    if (req.body.delivery_type !== undefined) {
+      const rawDt = String(req.body.delivery_type || '').trim().toLowerCase();
+      if (['domicilio', 'recoger', 'mostrador', 'presencial', 'mesa'].includes(rawDt)) {
+        nextDeliveryType = rawDt === 'presencial' ? 'mostrador' : rawDt;
+      }
+    }
+    const isDeliveryOrder = String(nextDeliveryType).toLowerCase() === 'domicilio';
+
+    let nextDeliveryFee = isDeliveryOrder ? Math.max(0, Math.round(Number(current.delivery_fee || 0))) : 0;
+    if (isDeliveryOrder && req.body.delivery_fee !== undefined && req.body.delivery_fee !== null && req.body.delivery_fee !== '') {
+      const parsedFee = Number(req.body.delivery_fee);
+      if (!Number.isFinite(parsedFee) || parsedFee < 0 || parsedFee > 500000) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', error: 'El valor del domicilio no es válido.' });
+      }
+      nextDeliveryFee = Math.round(parsedFee);
+    }
+    const nextTotal = netProducts + nextDeliveryFee;
+
+    // 2. Método de pago, comprobante y cambio
+    let nextPaymentMethod = current.payment_method || 'efectivo';
+    if (req.body.payment_method !== undefined && String(req.body.payment_method).trim()) {
+      const rawPm = String(req.body.payment_method).trim().toLowerCase();
+      if (!['efectivo', 'transferencia', 'compartido', 'nequi', 'bancolombia', 'rappi'].includes(rawPm)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', error: 'Método de pago no permitido.' });
+      }
+      nextPaymentMethod = rawPm;
+    }
+
+    let nextVoucher = current.voucher_reference || '';
+    if (req.body.voucher_reference !== undefined) {
+      nextVoucher = String(req.body.voucher_reference || '').trim().slice(0, 120);
+    }
+    if (nextPaymentMethod === 'efectivo' && req.body.voucher_reference === undefined && String(current.payment_method || '').toLowerCase() !== 'efectivo') {
+      // Si cambió de transferencia a efectivo y no envió comprobante, limpiar comprobante
+      nextVoucher = '';
+    }
+
+    let nextChange = Number(current.change_required || 0);
+    if (nextPaymentMethod !== 'efectivo') {
+      nextChange = 0;
+    } else if (req.body.cash_amount !== undefined && req.body.cash_amount !== null && req.body.cash_amount !== '') {
+      const cashAmt = Math.round(Number(req.body.cash_amount) || 0);
+      if (cashAmt > 0 && cashAmt < nextTotal) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          status: 'error',
+          error: `El efectivo recibido ($${cashAmt.toLocaleString('es-CO')}) no cubre el total de $${nextTotal.toLocaleString('es-CO')}.`,
+        });
+      }
+      nextChange = cashAmt > 0 ? Math.max(0, cashAmt - nextTotal) : 0;
+    } else if (nextTotal !== Number(current.total || 0)) {
+      nextChange = 0;
+    }
+
+    // 3. Notas generales y pago compartido en notas
+    let nextNotes = req.body.notes !== undefined
+      ? String(req.body.notes || '').trim().slice(0, 2000)
+      : (current.notes || '');
+
+    if (nextPaymentMethod === 'compartido' && (req.body.cash_split !== undefined || req.body.transfer_split !== undefined)) {
+      const cSplit = Math.max(0, Math.round(Number(req.body.cash_split || 0)));
+      const tSplit = Math.max(0, Math.round(Number(req.body.transfer_split || 0)));
+      if (cSplit + tSplit !== nextTotal) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          status: 'error',
+          error: `En pago compartido, Efectivo ($${cSplit.toLocaleString('es-CO')}) + Transferencia ($${tSplit.toLocaleString('es-CO')}) debe sumar exactamente $${nextTotal.toLocaleString('es-CO')}.`,
+        });
+      }
+      const cleanBaseNotes = String(nextNotes || '').replace(/\(Pago Compartido:[^)]*\)/gi, '').trim();
+      const splitTag = `(Pago Compartido: $${cSplit.toLocaleString('es-CO')} efectivo, $${tSplit.toLocaleString('es-CO')} transferencia)`;
+      nextNotes = cleanBaseNotes ? `${cleanBaseNotes} ${splitTag}` : splitTag;
+    } else if (nextPaymentMethod !== 'compartido' && String(current.payment_method || '').toLowerCase() === 'compartido') {
+      nextNotes = String(nextNotes || '').replace(/\(Pago Compartido:[^)]*\)/gi, '').trim();
+    }
+
+    let nextExtNotes = req.body.external_delivery_notes !== undefined
+      ? (String(req.body.external_delivery_notes || '').trim().slice(0, 3000) || null)
+      : current.external_delivery_notes;
+
+    // 4. Reasignación logística opcional (conserva el estado actual del pedido, incluso si ya está Entregado)
+    let nextDeliveryUserId = current.delivery_user_id;
+    let nextProviderType = current.delivery_provider_type;
+    let nextExtCompanyId = current.external_delivery_company_id;
+    let nextExtDriverId = current.external_driver_id;
+    let nextExtDriverName = current.external_driver_name;
+    let nextExtDriverPhone = current.external_driver_phone;
+    let nextExtCost = Number(current.external_delivery_cost || 0);
+
+    const logisticsMode = String(req.body.logistics_mode || 'unchanged').trim().toLowerCase();
+    if (!isDeliveryOrder || logisticsMode === 'clear') {
+      nextDeliveryUserId = null;
+      nextProviderType = null;
+      nextExtCompanyId = null;
+      nextExtDriverId = null;
+      nextExtDriverName = null;
+      nextExtDriverPhone = null;
+      nextExtCost = 0;
+    } else if (logisticsMode === 'own' && req.body.delivery_user_id) {
+      const drvId = Number(req.body.delivery_user_id);
+      const { rows: drvRows } = await client.query('SELECT id FROM pedidos_app_users WHERE id = $1', [drvId]);
+      if (!drvRows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', error: 'Domiciliario no encontrado.' });
+      }
+      nextDeliveryUserId = drvId;
+      nextProviderType = 'own';
+      nextExtCompanyId = null;
+      nextExtDriverId = null;
+      nextExtDriverName = null;
+      nextExtDriverPhone = null;
+      nextExtCost = 0;
+    } else if (logisticsMode === 'external' && req.body.external_delivery_company_id) {
+      const compId = Number(req.body.external_delivery_company_id);
+      const { rows: compRows } = await client.query('SELECT id, default_fee, integration_type FROM pedidos_app_delivery_companies WHERE id = $1', [compId]);
+      if (!compRows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', error: 'Empresa externa no encontrada.' });
+      }
+      nextDeliveryUserId = null;
+      nextProviderType = compRows[0].integration_type === 'api' ? 'external_api' : 'external_manual';
+      nextExtCompanyId = compId;
+      nextExtDriverId = req.body.external_driver_id ? Number(req.body.external_driver_id) : null;
+      nextExtDriverName = req.body.external_driver_name !== undefined
+        ? (String(req.body.external_driver_name || '').trim().slice(0, 160) || null)
+        : nextExtDriverName;
+      nextExtDriverPhone = req.body.external_driver_phone !== undefined
+        ? (String(req.body.external_driver_phone || '').trim().slice(0, 30) || null)
+        : nextExtDriverPhone;
+      nextExtCost = req.body.external_delivery_cost !== undefined && req.body.external_delivery_cost !== ''
+        ? Math.max(0, Math.round(Number(req.body.external_delivery_cost) || 0))
+        : Math.max(0, Math.round(Number(compRows[0].default_fee || 0)));
+    }
+
+    await client.query(`
+      UPDATE pedidos_app_orders
+      SET delivery_type = $1,
+          delivery_fee = $2,
+          total = $3,
+          payment_method = $4,
+          voucher_reference = $5,
+          change_required = $6,
+          notes = $7,
+          external_delivery_notes = $8,
+          delivery_user_id = $9,
+          delivery_provider_type = $10,
+          external_delivery_company_id = $11,
+          external_driver_id = $12,
+          external_driver_name = $13,
+          external_driver_phone = $14,
+          external_delivery_cost = $15,
+          version = COALESCE(version, 0) + 1,
+          updated_at = NOW()
+      WHERE id = $16
+    `, [
+      nextDeliveryType,
+      nextDeliveryFee,
+      nextTotal,
+      nextPaymentMethod,
+      nextVoucher || null,
+      nextChange,
+      nextNotes || null,
+      nextExtNotes,
+      nextDeliveryUserId,
+      nextProviderType,
+      nextExtCompanyId,
+      nextExtDriverId,
+      nextExtDriverName,
+      nextExtDriverPhone,
+      nextExtCost,
+      orderId,
+    ]);
+
+    await client.query(`
+      INSERT INTO pedidos_app_audit_logs
+        (user_id, username_attempted, module, action, details, request_data)
+      VALUES ($1, $2, 'Pedidos', 'Ajuste rápido de pedido', $3, $4::jsonb)
+    `, [
+      req.user?.id || null,
+      req.user?.username || null,
+      `Ajuste rápido en pedido #${orderId}`,
+      JSON.stringify({
+        orderId,
+        previous: {
+          payment_method: current.payment_method,
+          voucher_reference: current.voucher_reference,
+          delivery_fee: current.delivery_fee,
+          total: current.total,
+          delivery_user_id: current.delivery_user_id,
+          external_delivery_company_id: current.external_delivery_company_id,
+        },
+        next: {
+          payment_method: nextPaymentMethod,
+          voucher_reference: nextVoucher,
+          delivery_fee: nextDeliveryFee,
+          total: nextTotal,
+          delivery_user_id: nextDeliveryUserId,
+          external_delivery_company_id: nextExtCompanyId,
+        },
+      }),
+    ]);
+
+    await deliveryOrderService.appendDomainEvent(client, 'order_updated', 'order', orderId, {
+      orderId,
+      orderStatus: current.status,
+      deliveryStatus: current.delivery_status,
+    });
+
+    if (current.crm_contact_id) {
+      await client.query('SAVEPOINT crm_quick_refresh');
+      try {
+        await client.query('SELECT pedidos_app_crm_refresh_contact($1::bigint)', [current.crm_contact_id]);
+      } catch (_) {
+        await client.query('ROLLBACK TO SAVEPOINT crm_quick_refresh');
+      }
+    }
+
+    const { rows: enrichedRows } = await client.query(
+      `${ADMIN_ORDER_SELECT_SQL} WHERE o.id = $1`,
+      [orderId]
+    );
+    await client.query('COMMIT');
+
+    return res.json({ status: 'ok', order: enrichedRows[0] });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    return sendInternalError(res, error, 'No fue posible guardar el ajuste rápido del pedido.', { component: 'orders-quick-adjust' });
+  } finally {
+    client.release();
   }
 });
 
@@ -4349,13 +4723,35 @@ app.get('/api/pedidos/admin/inventory', authenticateToken, requirePermission('In
         COALESCE(i.unit_cost, i.average_cost, 0) AS unit_cost,
         i.category,
         i.status,
+        i.supplier,
         COALESCE(i.is_prepared, false) AS is_prepared,
         i.purchase_unit,
         COALESCE(i.conversion_factor, 1) AS conversion_factor,
         i.created_at,
-        i.updated_at
+        i.updated_at,
+        COALESCE(cons.daily_avg, 0)::numeric(14,4) AS daily_avg_consumption,
+        CASE
+          WHEN COALESCE(i.stock, 0) > 0 AND COALESCE(cons.daily_avg, 0) > 0
+            THEN ROUND((COALESCE(i.stock, 0) / cons.daily_avg)::numeric, 1)
+          ELSE NULL
+        END AS estimated_days_left,
+        COALESCE(rec.recipes_count, 0)::int AS recipes_count
       FROM pedidos_app_inventory i
-      ORDER BY i.name ASC
+      LEFT JOIN (
+        SELECT
+          inventory_id,
+          (SUM(ABS(quantity)) / 14.0) AS daily_avg
+        FROM pedidos_app_product_stock_movements
+        WHERE movement_type = 'VENTA'
+          AND created_at >= NOW() - INTERVAL '14 days'
+        GROUP BY inventory_id
+      ) cons ON cons.inventory_id = i.id
+      LEFT JOIN (
+        SELECT inventory_id, COUNT(*)::int AS recipes_count
+        FROM pedidos_app_product_recipes
+        GROUP BY inventory_id
+      ) rec ON rec.inventory_id = i.id
+      ORDER BY CASE WHEN COALESCE(i.status, 'Activo') = 'Inactivo' THEN 1 ELSE 0 END ASC, i.name ASC
     `);
     res.json({ status: 'ok', inventory: rows, items: rows, data: rows });
   } catch (error) {
@@ -4521,12 +4917,74 @@ app.put('/api/pedidos/admin/inventory/:id', authenticateToken, requirePermission
 });
 
 app.delete('/api/pedidos/admin/inventory/:id', authenticateToken, requirePermission('Inventario', 'eliminar'), async (req, res) => {
+  const client = await pool.connect();
   try {
     const { id } = req.params;
-    await pool.query('DELETE FROM pedidos_app_inventory WHERE id = $1', [id]);
-    res.json({ status: 'ok' });
+    const forceDelete = req.query.force === 'true';
+    await client.query('BEGIN');
+
+    const { rows: invRows } = await client.query(
+      'SELECT id, name, status FROM pedidos_app_inventory WHERE id = $1 FOR UPDATE',
+      [id]
+    );
+    if (!invRows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', error: 'Insumo no encontrado.' });
+    }
+
+    const { rows: activeRecipes } = await client.query(
+      `SELECT p.title
+       FROM pedidos_app_product_recipes pr
+       JOIN pedidos_app_products p ON p.id = pr.product_id
+       WHERE pr.inventory_id = $1
+       LIMIT 5`,
+      [id]
+    );
+    if (activeRecipes.length > 0 && !forceDelete) {
+      await client.query('ROLLBACK');
+      const names = activeRecipes.map((r) => r.title).join(', ');
+      return res.status(409).json({
+        status: 'error',
+        code: 'SUPPLY_IN_RECIPES',
+        error: `Este insumo está vinculado en recetas (${names}). Quítalo primero de esas recetas antes de eliminarlo.`,
+      });
+    }
+
+    // Verificar si existen restricciones fuertes (lotes o consumos históricos de órdenes)
+    const { rows: restrictedRefs } = await client.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM pedidos_app_inventory_lots WHERE inventory_id = $1) AS lots_cnt,
+         (SELECT COUNT(*)::int FROM pedidos_app_inventory_movements WHERE inventory_id = $1) AS mov_cnt,
+         (SELECT COUNT(*)::int FROM pedidos_app_order_inventory_consumptions WHERE inventory_id = $1) AS cons_cnt`,
+      [id]
+    );
+    const hasRestricted = (restrictedRefs[0]?.lots_cnt || 0) > 0
+      || (restrictedRefs[0]?.mov_cnt || 0) > 0
+      || (restrictedRefs[0]?.cons_cnt || 0) > 0;
+
+    if (hasRestricted) {
+      await client.query(
+        `UPDATE pedidos_app_inventory
+         SET status = 'Inactivo', track_stock = FALSE, stock = 0, updated_at = NOW()
+         WHERE id = $1`,
+        [id]
+      );
+      await client.query('COMMIT');
+      return res.json({
+        status: 'ok',
+        archived: true,
+        message: 'Insumo archivado como Inactivo para preservar la trazabilidad contable de órdenes anteriores.',
+      });
+    }
+
+    await client.query('DELETE FROM pedidos_app_inventory WHERE id = $1', [id]);
+    await client.query('COMMIT');
+    return res.json({ status: 'ok', deleted: true, message: 'Insumo eliminado definitivamente.' });
   } catch (error) {
-    sendInternalError(res, error);
+    await client.query('ROLLBACK').catch(() => {});
+    return sendInternalError(res, error);
+  } finally {
+    client.release();
   }
 });
 
@@ -6924,6 +7382,30 @@ app.post('/api/pedidos/admin/recipes', authenticateToken, requirePermission('Inv
   }
 });
 
+app.put('/api/pedidos/admin/recipes/:id', authenticateToken, requirePermission('Inventario', 'recetas'), async (req, res) => {
+  try {
+    const qty = Number(req.body?.quantity);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return res.status(400).json({ status: 'error', error: 'La cantidad debe ser mayor a cero.' });
+    }
+    const { rows } = await pool.query(
+      `UPDATE pedidos_app_product_recipes
+       SET quantity = $1,
+           is_controlled = COALESCE($2, is_controlled),
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING *`,
+      [qty, typeof req.body?.is_controlled === 'boolean' ? req.body.is_controlled : null, req.params.id]
+    );
+    if (!rows.length) {
+      return res.status(404).json({ status: 'error', error: 'Ítem de receta no encontrado.' });
+    }
+    return res.json({ status: 'ok', recipe: rows[0] });
+  } catch (error) {
+    return sendInternalError(res, error, 'No fue posible actualizar la cantidad en la receta.', { component: 'recipes' });
+  }
+});
+
 app.delete('/api/pedidos/admin/recipes/:id', authenticateToken, requirePermission('Inventario', 'recetas'), async (req, res) => {
   try {
     await pool.query('DELETE FROM pedidos_app_product_recipes WHERE id = $1', [req.params.id]);
@@ -7004,10 +7486,14 @@ app.get('/api/pedidos/admin/profitability', authenticateToken, requirePermission
         p.title,
         p.category,
         p.price,
+        p.has_discount,
+        p.original_price,
+        p.discount_type,
+        p.discount_value,
         p.status,
         COALESCE(
           (
-            SELECT SUM(pr.quantity * COALESCE(inv.average_cost, 0))
+            SELECT SUM(pr.quantity * COALESCE(inv.average_cost, inv.unit_cost, 0))
             FROM pedidos_app_product_recipes pr
             JOIN pedidos_app_inventory inv ON inv.id = pr.inventory_id
             WHERE pr.product_id = p.id AND pr.is_controlled = true
@@ -7022,6 +7508,15 @@ app.get('/api/pedidos/admin/profitability', authenticateToken, requirePermission
         ) AS ingredients_count,
         COALESCE(
           (
+            SELECT COUNT(*)::int
+            FROM pedidos_app_product_recipes pr
+            JOIN pedidos_app_inventory inv ON inv.id = pr.inventory_id
+            WHERE pr.product_id = p.id AND pr.is_controlled = true
+              AND COALESCE(inv.average_cost, inv.unit_cost, 0) <= 0
+          ), 0
+        ) AS zero_cost_ingredients_count,
+        COALESCE(
+          (
             SELECT json_agg(
               json_build_object(
                 'id', pr.id,
@@ -7029,8 +7524,8 @@ app.get('/api/pedidos/admin/profitability', authenticateToken, requirePermission
                 'name', inv.name,
                 'unit', inv.unit,
                 'quantity', pr.quantity,
-                'average_cost', COALESCE(inv.average_cost, 0),
-                'subtotal_cost', ROUND((pr.quantity * COALESCE(inv.average_cost, 0))::numeric, 2)
+                'average_cost', COALESCE(inv.average_cost, inv.unit_cost, 0),
+                'subtotal_cost', ROUND((pr.quantity * COALESCE(inv.average_cost, inv.unit_cost, 0))::numeric, 2)
               ) ORDER BY inv.name ASC
             )
             FROM pedidos_app_product_recipes pr
@@ -7043,18 +7538,34 @@ app.get('/api/pedidos/admin/profitability', authenticateToken, requirePermission
     `);
 
     const profitability = rows.map(prod => {
-      const price = Number(prod.price) || 0;
+      const activePrice = Number(prod.price) || 0;
+      const origNum = prod.original_price !== null && prod.original_price !== undefined
+        ? Number(prod.original_price)
+        : 0;
+      const hasDiscount = Boolean(prod.has_discount) && origNum > activePrice;
+      const regularPrice = hasDiscount ? origNum : activePrice;
       const cost = Math.round(Number(prod.recipe_cost) * 100) / 100;
-      const profit = price - cost;
-      const margin = price > 0 ? Math.round((profit / price) * 1000) / 10 : 0;
+      const profit = activePrice - cost;
+      const margin = activePrice > 0 ? Math.round((profit / activePrice) * 1000) / 10 : 0;
+      const regularProfit = regularPrice - cost;
+      const regularMargin = regularPrice > 0 ? Math.round((regularProfit / regularPrice) * 1000) / 10 : 0;
+      const discountPercent = hasDiscount && regularPrice > 0
+        ? Math.round(((regularPrice - activePrice) / regularPrice) * 100)
+        : 0;
+
       return {
         id: prod.id,
         product_id: prod.id,
         title: prod.title,
         product_title: prod.title,
         category: prod.category || 'General',
-        price,
-        sale_price: price,
+        price: activePrice,
+        sale_price: activePrice,
+        has_discount: hasDiscount,
+        original_price: hasDiscount ? regularPrice : null,
+        discount_percent: discountPercent,
+        regular_profit: regularProfit,
+        regular_margin: regularMargin,
         cost,
         recipe_cost: cost,
         profit,
@@ -7062,6 +7573,7 @@ app.get('/api/pedidos/admin/profitability', authenticateToken, requirePermission
         margin,
         margin_percent: margin,
         ingredients_count: prod.ingredients_count,
+        zero_cost_ingredients_count: Number(prod.zero_cost_ingredients_count) || 0,
         has_recipe: prod.ingredients_count > 0,
         ingredients: prod.ingredients || [],
         status: prod.status || 'Activo'
@@ -7154,9 +7666,156 @@ app.get('/api/pedidos/admin/inventory-purchases', authenticateToken, requirePerm
   }
 });
 
-app.post('/api/pedidos/admin/inventory-purchases', authenticateToken, requirePermission('Inventario', 'compras'), async (req, res) => {
-  const { inventory_id, quantity, purchase_unit, unit_cost, total_cost, supplier, purchase_date, notes, invoice_url, receipt_url } = req.body;
+async function executeInventoryPurchaseLine(client, linePayload, username = 'Sistema') {
+  const {
+    inventory_id,
+    quantity,
+    purchase_unit,
+    unit_cost,
+    total_cost,
+    supplier,
+    purchase_date,
+    notes,
+    invoice_url,
+    receipt_url,
+    reset_negative_stock,
+  } = linePayload;
+
   const rawQty = Number(quantity);
+  if (!inventory_id || !Number.isFinite(rawQty) || rawQty <= 0) {
+    throw httpError(400, 'Cada línea de compra debe tener insumo y cantidad mayor a cero.');
+  }
+
+  const { rows: invRows } = await client.query(
+    'SELECT id, name, unit, stock, track_stock, average_cost, purchase_unit, conversion_factor FROM pedidos_app_inventory WHERE id::text = $1 FOR UPDATE',
+    [inventory_id]
+  );
+  if (!invRows.length) throw httpError(400, 'El insumo seleccionado no existe.');
+
+  const inv = invRows[0];
+  const baseUnit = (inv.unit || 'unidad').toLowerCase().trim();
+  const pUnit = (purchase_unit || baseUnit).toLowerCase().trim();
+
+  let conversionMultiplier = 1;
+  if (inv.conversion_factor && Number(inv.conversion_factor) > 1 && (pUnit === (inv.purchase_unit || '').toLowerCase().trim() || ['caja', 'paca', 'paquete', 'bolsa'].includes(pUnit))) {
+    conversionMultiplier = Number(inv.conversion_factor);
+  } else if (['gramos', 'g'].includes(baseUnit)) {
+    if (['kg', 'kilogramos', 'kilos', 'kilo'].includes(pUnit)) conversionMultiplier = 1000;
+    else if (['lb', 'libras', 'libra'].includes(pUnit)) conversionMultiplier = 500;
+    else if (['gramos', 'g'].includes(pUnit)) conversionMultiplier = 1;
+    else throw httpError(400, `La unidad de compra "${pUnit}" no es compatible con "${inv.name}" (${baseUnit}). Usa Kg o gramos.`);
+  } else if (['mililitros', 'ml'].includes(baseUnit)) {
+    if (['l', 'litros', 'litro'].includes(pUnit)) conversionMultiplier = 1000;
+    else if (['mililitros', 'ml'].includes(pUnit)) conversionMultiplier = 1;
+    else throw httpError(400, `La unidad de compra "${pUnit}" no es compatible con "${inv.name}" (${baseUnit}). Usa Litros o ml.`);
+  } else if (['unidad', 'unidades', 'unid'].includes(baseUnit)) {
+    if (['unidad', 'unidades', 'unid'].includes(pUnit)) conversionMultiplier = 1;
+    else if (['docena', 'docenas'].includes(pUnit)) conversionMultiplier = 12;
+    else if (['kg', 'g', 'l', 'ml'].includes(pUnit)) {
+      throw httpError(400, `No es posible convertir "${pUnit}" a unidades físicas en "${inv.name}" sin factor de conversión.`);
+    }
+  }
+
+  const convertedQty = rawQty * conversionMultiplier;
+  let finalTotalCost = Number(total_cost);
+  const inputUnitCost = Number(unit_cost);
+
+  if (Number.isFinite(finalTotalCost) && finalTotalCost > 0) {
+    // Costo total provisto
+  } else if (Number.isFinite(inputUnitCost) && inputUnitCost >= 0) {
+    finalTotalCost = rawQty * inputUnitCost;
+  } else {
+    throw httpError(400, `Debes indicar el costo total o unitario para "${inv.name}".`);
+  }
+
+  const finalUnitCostBase = Math.round((finalTotalCost / convertedQty) * 10000) / 10000;
+  let currentStock = Number(inv.stock) || 0;
+  const currentAvgCost = Number(inv.average_cost) || 0;
+
+  // Si estaba en negativo y el usuario marcó reiniciar en 0 antes de sumar la compra, auditar la corrección a 0
+  if (reset_negative_stock && currentStock < 0) {
+    const negDelta = Math.abs(currentStock);
+    await client.query(
+      `INSERT INTO pedidos_app_product_stock_movements
+        (inventory_id, movement_type, quantity, balance_after, unit_cost, total_cost, reason, created_by)
+       VALUES ($1, 'CORRECCION', $2, 0, $3, 0, $4, $5)`,
+      [
+        inv.id,
+        negDelta,
+        currentAvgCost,
+        `Reinicio de saldo negativo (${currentStock} -> 0 ${baseUnit}) previo a ingreso de compra nueva`,
+        username,
+      ]
+    );
+    currentStock = 0;
+  }
+
+  let newAvgCost = finalUnitCostBase;
+  if (currentStock > 0) {
+    newAvgCost = Math.round((((currentStock * currentAvgCost) + finalTotalCost) / (currentStock + convertedQty)) * 10000) / 10000;
+  }
+  const newStock = currentStock + convertedQty;
+
+  let supplierId = null;
+  if (supplier && supplier.trim()) {
+    const { rows: supMatch } = await client.query(
+      'SELECT id FROM pedidos_app_suppliers WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) LIMIT 1',
+      [supplier.trim()]
+    );
+    if (supMatch.length > 0) supplierId = supMatch[0].id;
+  }
+
+  const normalizedSupplier = await getCanonicalSupplierName(client, supplier);
+
+  const purchaseNotes = [
+    notes?.trim(),
+    conversionMultiplier !== 1 ? `Conversión: ${rawQty} ${pUnit} = ${convertedQty} ${baseUnit} ($${finalUnitCostBase}/${baseUnit})` : null,
+  ].filter(Boolean).join(' | ');
+
+  const finalInvoiceUrl = (invoice_url || receipt_url || '').trim() || null;
+
+  const { rows: purchaseRows } = await client.query(
+    `INSERT INTO pedidos_app_inventory_purchases 
+      (inventory_id, quantity, unit_cost, total_cost, supplier, supplier_id, purchase_date, notes, created_by, invoice_url)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+    [
+      inv.id,
+      convertedQty,
+      finalUnitCostBase,
+      finalTotalCost,
+      normalizedSupplier,
+      supplierId,
+      purchase_date ? String(purchase_date).slice(0, 10) : new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()),
+      purchaseNotes,
+      username,
+      finalInvoiceUrl,
+    ]
+  );
+
+  await client.query(
+    `UPDATE pedidos_app_inventory
+     SET stock = $1,
+         average_cost = $2,
+         unit_cost = $3,
+         supplier = CASE WHEN $4 <> 'General' THEN $4 ELSE COALESCE(supplier, $4) END,
+         updated_at = NOW()
+     WHERE id = $5`,
+    [newStock, newAvgCost, finalUnitCostBase, normalizedSupplier, inv.id]
+  );
+
+  const movementReason = `Compra ${normalizedSupplier}: ${rawQty} ${pUnit} (${conversionMultiplier !== 1 ? '+' + convertedQty + ' ' + baseUnit : '+' + convertedQty})`;
+
+  await client.query(
+    `INSERT INTO pedidos_app_product_stock_movements (inventory_id, movement_type, quantity, balance_after, unit_cost, total_cost, reason, purchase_id, created_by)
+     VALUES ($1, 'COMPRA', $2, $3, $4, $5, $6, $7, $8)`,
+    [inv.id, convertedQty, newStock, finalUnitCostBase, finalTotalCost, movementReason, purchaseRows[0].id, username]
+  );
+
+  return purchaseRows[0];
+}
+
+app.post('/api/pedidos/admin/inventory-purchases', authenticateToken, requirePermission('Inventario', 'compras'), async (req, res) => {
+  const rawQty = Number(req.body?.quantity);
   if (!Number.isFinite(rawQty) || rawQty <= 0) {
     return res.status(400).json({ status: 'error', error: 'La cantidad debe ser mayor a cero' });
   }
@@ -7164,111 +7823,119 @@ app.post('/api/pedidos/admin/inventory-purchases', authenticateToken, requirePer
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { rows: invRows } = await client.query(
-      'SELECT id, name, unit, stock, track_stock, average_cost, purchase_unit, conversion_factor FROM pedidos_app_inventory WHERE id::text = $1 FOR UPDATE',
-      [inventory_id]
-    );
-    if (!invRows.length) throw httpError(400, 'El insumo no existe.');
-    
-    const inv = invRows[0];
-    const baseUnit = (inv.unit || 'unidad').toLowerCase().trim();
-    const pUnit = (purchase_unit || baseUnit).toLowerCase().trim();
-
-    // Reglas de conversión de unidades
-    let conversionMultiplier = 1;
-    if (inv.conversion_factor && Number(inv.conversion_factor) > 1 && (pUnit === (inv.purchase_unit || '').toLowerCase().trim() || ['caja', 'paca', 'paquete', 'bolsa'].includes(pUnit))) {
-      conversionMultiplier = Number(inv.conversion_factor);
-    } else if (['gramos', 'g'].includes(baseUnit)) {
-      if (['kg', 'kilogramos', 'kilos', 'kilo'].includes(pUnit)) conversionMultiplier = 1000;
-      else if (['lb', 'libras', 'libra'].includes(pUnit)) conversionMultiplier = 500;
-      else if (['gramos', 'g'].includes(pUnit)) conversionMultiplier = 1;
-      else throw httpError(400, `La unidad de compra "${pUnit}" no es compatible con la unidad base "${baseUnit}". Usa Kg o gramos.`);
-    } else if (['mililitros', 'ml'].includes(baseUnit)) {
-      if (['l', 'litros', 'litro'].includes(pUnit)) conversionMultiplier = 1000;
-      else if (['mililitros', 'ml'].includes(pUnit)) conversionMultiplier = 1;
-      else throw httpError(400, `La unidad de compra "${pUnit}" no es compatible con la unidad base "${baseUnit}". Usa Litros o ml.`);
-    } else if (['unidad', 'unidades', 'unid'].includes(baseUnit)) {
-      if (['unidad', 'unidades', 'unid'].includes(pUnit)) conversionMultiplier = 1;
-      else if (['docena', 'docenas'].includes(pUnit)) conversionMultiplier = 12;
-      else if (['kg', 'g', 'l', 'ml'].includes(pUnit)) {
-        throw httpError(400, `No es posible convertir "${pUnit}" a unidades físicas sin una regla de rendimiento.`);
-      }
-    }
-
-    const convertedQty = rawQty * conversionMultiplier;
-    let finalTotalCost = Number(total_cost);
-    let inputUnitCost = Number(unit_cost);
-
-    if (Number.isFinite(finalTotalCost) && finalTotalCost > 0) {
-      // Costo total provisto
-    } else if (Number.isFinite(inputUnitCost) && inputUnitCost >= 0) {
-      finalTotalCost = rawQty * inputUnitCost;
-    } else {
-      throw httpError(400, 'Debes indicar el costo total o el costo unitario de la compra.');
-    }
-
-    const finalUnitCostBase = Math.round((finalTotalCost / convertedQty) * 10000) / 10000;
-    const currentStock = Number(inv.stock) || 0;
-    const currentAvgCost = Number(inv.average_cost) || 0;
-
-    let newAvgCost = finalUnitCostBase;
-    if (currentStock > 0) {
-      newAvgCost = Math.round((((currentStock * currentAvgCost) + finalTotalCost) / (currentStock + convertedQty)) * 10000) / 10000;
-    }
-    const newStock = currentStock + convertedQty;
-
-    // Buscar supplier_id si existe
-    let supplierId = null;
-    if (supplier && supplier.trim()) {
-      const { rows: supMatch } = await client.query(
-        'SELECT id FROM pedidos_app_suppliers WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) LIMIT 1',
-        [supplier.trim()]
-      );
-      if (supMatch.length > 0) supplierId = supMatch[0].id;
-    }
-
-    const normalizedSupplier = await getCanonicalSupplierName(client, supplier);
-
-    const purchaseNotes = [
-      notes?.trim(),
-      conversionMultiplier !== 1 ? `Conversión: ${rawQty} ${pUnit} = ${convertedQty} ${baseUnit} ($${finalUnitCostBase}/${baseUnit})` : null
-    ].filter(Boolean).join(' | ');
-
-    const finalInvoiceUrl = (invoice_url || receipt_url || '').trim() || null;
-
-    const { rows: purchaseRows } = await client.query(
-      `INSERT INTO pedidos_app_inventory_purchases 
-        (inventory_id, quantity, unit_cost, total_cost, supplier, supplier_id, purchase_date, notes, created_by, invoice_url)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
-      [
-        inv.id,
-        convertedQty,
-        finalUnitCostBase,
-        finalTotalCost,
-        normalizedSupplier,
-        supplierId,
-        purchase_date ? String(purchase_date).slice(0, 10) : new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()),
-        purchaseNotes,
-        req.user?.username || 'Sistema',
-        finalInvoiceUrl
-      ]
-    );
-
-    await client.query('UPDATE pedidos_app_inventory SET stock = $1, average_cost = $2, unit_cost = $3, updated_at = NOW() WHERE id = $4', [newStock, newAvgCost, finalUnitCostBase, inv.id]);
-
-    const movementReason = `Compra ${normalizedSupplier}: ${rawQty} ${pUnit} (${conversionMultiplier !== 1 ? '+' + convertedQty + ' ' + baseUnit : '+' + convertedQty})`;
-
-    await client.query(
-      `INSERT INTO pedidos_app_product_stock_movements (inventory_id, movement_type, quantity, balance_after, unit_cost, total_cost, reason, purchase_id, created_by)
-       VALUES ($1, 'COMPRA', $2, $3, $4, $5, $6, $7, $8)`,
-      [inv.id, convertedQty, newStock, finalUnitCostBase, finalTotalCost, movementReason, purchaseRows[0].id, req.user?.username || 'Sistema']
-    );
-
+    const purchase = await executeInventoryPurchaseLine(client, req.body, req.user?.username || 'Sistema');
     await client.query('COMMIT');
-    res.json({ status: 'ok', purchase: purchaseRows[0] });
+    return res.json({ status: 'ok', purchase });
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     return sendInternalError(res, error, 'No fue posible registrar la compra de inventario.', { component: 'inventory-purchases' });
+  } finally {
+    client.release();
+  }
+});
+
+// --- REGISTRO ATÓMICO DE FACTURA MULTI-INSUMO ---
+app.post('/api/pedidos/admin/inventory-purchases/batch', authenticateToken, requirePermission('Inventario', 'compras'), async (req, res) => {
+  const { supplier, purchase_date, notes, invoice_url, receipt_url, reset_negative_stock, items } = req.body || {};
+  if (!Array.isArray(items) || items.length === 0 || items.length > 50) {
+    return res.status(400).json({ status: 'error', error: 'Debes incluir al menos 1 insumo (máximo 50) en la factura.' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const createdPurchases = [];
+    const username = req.user?.username || 'Sistema';
+
+    for (const line of items) {
+      const mergedNotes = [notes?.trim(), line?.notes?.trim()].filter(Boolean).join(' · ');
+      const created = await executeInventoryPurchaseLine(
+        client,
+        {
+          inventory_id: line.inventory_id,
+          quantity: line.quantity,
+          purchase_unit: line.purchase_unit,
+          unit_cost: line.unit_cost,
+          total_cost: line.total_cost,
+          supplier,
+          purchase_date,
+          notes: mergedNotes,
+          invoice_url,
+          receipt_url,
+          reset_negative_stock: Boolean(reset_negative_stock || line.reset_negative_stock),
+        },
+        username
+      );
+      createdPurchases.push(created);
+    }
+
+    await client.query('COMMIT');
+    return res.json({
+      status: 'ok',
+      count: createdPurchases.length,
+      purchases: createdPurchases,
+    });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    return sendInternalError(res, error, 'No fue posible registrar la factura multi-insumo.', { component: 'inventory-purchases' });
+  } finally {
+    client.release();
+  }
+});
+
+// --- ANULACIÓN SEGURA DE COMPRA CON REVERSIÓN EN KARDEX ---
+app.delete('/api/pedidos/admin/inventory-purchases/:id', authenticateToken, requirePermission('Inventario', 'compras'), async (req, res) => {
+  const { id } = req.params;
+  const reason = String(req.body?.reason || req.query?.reason || 'Compra anulada por error de registro').trim().slice(0, 240);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: purRows } = await client.query(
+      'SELECT * FROM pedidos_app_inventory_purchases WHERE id = $1 FOR UPDATE',
+      [id]
+    );
+    if (!purRows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', error: 'La compra ya no existe.' });
+    }
+    const pur = purRows[0];
+
+    const { rows: invRows } = await client.query(
+      'SELECT id, name, unit, stock, average_cost FROM pedidos_app_inventory WHERE id = $1 FOR UPDATE',
+      [pur.inventory_id]
+    );
+    if (invRows.length > 0) {
+      const inv = invRows[0];
+      const qtyToReverse = Number(pur.quantity) || 0;
+      const newStock = (Number(inv.stock) || 0) - qtyToReverse;
+
+      await client.query(
+        'UPDATE pedidos_app_inventory SET stock = $1, updated_at = NOW() WHERE id = $2',
+        [newStock, inv.id]
+      );
+
+      await client.query(
+        `INSERT INTO pedidos_app_product_stock_movements
+          (inventory_id, movement_type, quantity, balance_after, unit_cost, total_cost, reason, created_by)
+         VALUES ($1, 'CORRECCION', $2, $3, $4, $5, $6, $7)`,
+        [
+          inv.id,
+          -qtyToReverse,
+          newStock,
+          Number(pur.unit_cost) || 0,
+          Number(pur.total_cost) || 0,
+          `Anulación Compra #${pur.id} (${pur.supplier || 'General'}): -${qtyToReverse} ${inv.unit || ''}. Motivo: ${reason}`,
+          req.user?.username || 'Sistema',
+        ]
+      );
+    }
+
+    await client.query('DELETE FROM pedidos_app_inventory_purchases WHERE id = $1', [id]);
+    await client.query('COMMIT');
+    return res.json({ status: 'ok', message: 'Compra anulada y stock revertido en Kardex.' });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    return sendInternalError(res, error, 'No fue posible anular la compra.', { component: 'inventory-purchases' });
   } finally {
     client.release();
   }

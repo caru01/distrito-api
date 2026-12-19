@@ -19,34 +19,110 @@ module.exports = function(app, { pool, authenticateToken }) {
   // 1. GESTIÓN DE PROVEEDORES
   // ==========================================
 
-  // Listar proveedores con estadísticas de compras
+  // Listar proveedores con estadísticas de compras e insumos que suministran (con comparador de precios)
   app.get('/api/pedidos/admin/suppliers', authenticateToken, async (req, res) => {
     try {
-      const { rows } = await pool.query(`
-        SELECT 
-          s.id,
-          s.name,
-          s.contact_name,
-          s.phone,
-          s.email,
-          s.nit,
-          s.address,
-          s.category,
-          s.payment_terms,
-          s.notes,
-          s.is_active,
-          s.created_at,
-          s.updated_at,
-          COUNT(p.id)::int AS purchases_count,
-          COALESCE(SUM(p.total_cost), 0)::numeric(14,2) AS total_spent,
-          MAX(p.purchase_date) AS last_purchase_date
-        FROM pedidos_app_suppliers s
-        LEFT JOIN pedidos_app_inventory_purchases p 
-          ON p.supplier_id = s.id OR (p.supplier = s.name AND p.supplier_id IS NULL)
-        GROUP BY s.id
-        ORDER BY s.is_active DESC, s.name ASC
-      `);
-      res.json({ status: 'ok', suppliers: rows });
+      const [{ rows }, { rows: priceRows }] = await Promise.all([
+        pool.query(`
+          SELECT 
+            s.id,
+            s.name,
+            s.contact_name,
+            s.phone,
+            s.email,
+            s.nit,
+            s.address,
+            s.category,
+            s.payment_terms,
+            s.notes,
+            s.is_active,
+            s.created_at,
+            s.updated_at,
+            COUNT(p.id)::int AS purchases_count,
+            COALESCE(SUM(p.total_cost), 0)::numeric(14,2) AS total_spent,
+            MAX(p.purchase_date) AS last_purchase_date
+          FROM pedidos_app_suppliers s
+          LEFT JOIN pedidos_app_inventory_purchases p 
+            ON p.supplier_id = s.id OR LOWER(TRIM(p.supplier)) = LOWER(TRIM(s.name))
+          GROUP BY s.id
+          ORDER BY s.is_active DESC, s.name ASC
+        `),
+        pool.query(`
+          WITH ranked AS (
+            SELECT
+              COALESCE(s.id::text, LOWER(TRIM(p.supplier))) AS sup_key,
+              s.id AS supplier_id,
+              LOWER(TRIM(COALESCE(s.name, p.supplier))) AS supplier_lower,
+              inv.id AS inventory_id,
+              inv.name AS inventory_name,
+              inv.unit,
+              p.unit_cost::numeric(14,4) AS unit_cost,
+              p.total_cost::numeric(14,2) AS total_cost,
+              p.quantity::numeric(14,4) AS quantity,
+              to_char(p.purchase_date, 'YYYY-MM-DD') AS purchase_date,
+              ROW_NUMBER() OVER (
+                PARTITION BY COALESCE(s.id::text, LOWER(TRIM(p.supplier))), inv.id
+                ORDER BY p.purchase_date DESC, p.id DESC
+              ) AS rn
+            FROM pedidos_app_inventory_purchases p
+            JOIN pedidos_app_inventory inv ON inv.id = p.inventory_id
+            LEFT JOIN pedidos_app_suppliers s
+              ON p.supplier_id = s.id OR LOWER(TRIM(p.supplier)) = LOWER(TRIM(s.name))
+          )
+          SELECT
+            r1.supplier_id,
+            r1.supplier_lower,
+            r1.inventory_id,
+            r1.inventory_name,
+            r1.unit,
+            r1.unit_cost AS last_unit_cost,
+            r1.total_cost AS last_total_cost,
+            r1.quantity AS last_quantity,
+            r1.purchase_date AS last_purchase_date,
+            r2.unit_cost AS prev_unit_cost,
+            r2.purchase_date AS prev_purchase_date
+          FROM ranked r1
+          LEFT JOIN ranked r2
+            ON r2.sup_key = r1.sup_key AND r2.inventory_id = r1.inventory_id AND r2.rn = 2
+          WHERE r1.rn = 1
+          ORDER BY r1.inventory_name ASC
+        `),
+      ]);
+
+      const itemsBySupId = new Map();
+      const itemsBySupLower = new Map();
+      for (const pr of priceRows) {
+        const last = Number(pr.last_unit_cost) || 0;
+        const prev = pr.prev_unit_cost !== null && pr.prev_unit_cost !== undefined ? Number(pr.prev_unit_cost) : null;
+        const pctChange = prev && prev > 0 ? Math.round(((last - prev) / prev) * 1000) / 10 : null;
+        const entry = {
+          inventory_id: pr.inventory_id,
+          name: pr.inventory_name,
+          unit: pr.unit,
+          last_unit_cost: last,
+          prev_unit_cost: prev,
+          pct_change: pctChange,
+          last_purchase_date: pr.last_purchase_date,
+          prev_purchase_date: pr.prev_purchase_date,
+        };
+        if (pr.supplier_id) {
+          const k = String(pr.supplier_id);
+          if (!itemsBySupId.has(k)) itemsBySupId.set(k, []);
+          itemsBySupId.get(k).push(entry);
+        } else if (pr.supplier_lower) {
+          if (!itemsBySupLower.has(pr.supplier_lower)) itemsBySupLower.set(pr.supplier_lower, []);
+          itemsBySupLower.get(pr.supplier_lower).push(entry);
+        }
+      }
+
+      const enriched = rows.map((s) => ({
+        ...s,
+        supplied_items: itemsBySupId.get(String(s.id))
+          || itemsBySupLower.get(String(s.name || '').trim().toLowerCase())
+          || [],
+      }));
+
+      res.json({ status: 'ok', suppliers: enriched });
     } catch (error) {
       return sendInternalError(res, error, 'No fue posible listar los proveedores.', { component: 'inventory-advanced-api' });
     }
@@ -1655,13 +1731,15 @@ module.exports = function(app, { pool, authenticateToken }) {
 
   app.get('/api/pedidos/admin/inventory/valuation', authenticateToken, async (req, res) => {
     try {
-      // 1. Resumen general
+      // 1. Resumen general (sin permitir que saldos negativos resten capital almacenado)
       const { rows: summary } = await pool.query(`
         SELECT 
           COUNT(*)::int AS total_items,
           COALESCE(SUM(CASE WHEN stock > 0 THEN stock * COALESCE(average_cost, unit_cost, 0) ELSE 0 END), 0)::numeric(14,2) AS total_valuation,
           COUNT(CASE WHEN stock <= min_stock AND track_stock = true THEN 1 END)::int AS low_stock_count,
           COUNT(CASE WHEN stock <= 0 AND track_stock = true THEN 1 END)::int AS out_of_stock_count,
+          COUNT(CASE WHEN stock < 0 AND track_stock = true THEN 1 END)::int AS negative_stock_count,
+          COUNT(CASE WHEN COALESCE(average_cost, unit_cost, 0) <= 0 AND COALESCE(status, 'Activo') = 'Activo' THEN 1 END)::int AS zero_cost_count,
           COUNT(CASE WHEN is_prepared = true THEN 1 END)::int AS prepared_items_count
         FROM pedidos_app_inventory
       `);
@@ -1687,7 +1765,7 @@ module.exports = function(app, { pool, authenticateToken }) {
         ORDER BY valuation DESC
       `);
 
-      // 4. Top 10 insumos de mayor valor almacenado en bodega
+      // 4. Top 15 insumos de mayor valor almacenado en bodega
       const { rows: topValued } = await pool.query(`
         SELECT 
           id,
@@ -1699,15 +1777,68 @@ module.exports = function(app, { pool, authenticateToken }) {
         FROM pedidos_app_inventory
         WHERE stock > 0
         ORDER BY total_value DESC
-        LIMIT 10
+        LIMIT 15
       `);
+
+      // 5. Variación de costos (inflación / bajadas de precio entre las 2 últimas compras de cada insumo)
+      const { rows: rawPriceVars } = await pool.query(`
+        WITH ranked AS (
+          SELECT
+            p.inventory_id,
+            inv.name,
+            inv.unit,
+            p.unit_cost::numeric(14,4) AS unit_cost,
+            COALESCE(s.name, p.supplier, 'General') AS supplier_name,
+            to_char(p.purchase_date, 'YYYY-MM-DD') AS purchase_date,
+            ROW_NUMBER() OVER (PARTITION BY p.inventory_id ORDER BY p.purchase_date DESC, p.id DESC) AS rn
+          FROM pedidos_app_inventory_purchases p
+          JOIN pedidos_app_inventory inv ON inv.id = p.inventory_id
+          LEFT JOIN pedidos_app_suppliers s
+            ON p.supplier_id = s.id OR LOWER(TRIM(p.supplier)) = LOWER(TRIM(s.name))
+        )
+        SELECT
+          r1.inventory_id,
+          r1.name,
+          r1.unit,
+          r1.unit_cost AS last_unit_cost,
+          r1.supplier_name AS last_supplier,
+          r1.purchase_date AS last_purchase_date,
+          r2.unit_cost AS prev_unit_cost,
+          r2.supplier_name AS prev_supplier,
+          r2.purchase_date AS prev_purchase_date
+        FROM ranked r1
+        LEFT JOIN ranked r2 ON r2.inventory_id = r1.inventory_id AND r2.rn = 2
+        WHERE r1.rn = 1 AND r2.unit_cost IS NOT NULL AND r2.unit_cost > 0
+        ORDER BY ABS((r1.unit_cost - r2.unit_cost) / r2.unit_cost) DESC
+      `);
+
+      const priceVariations = rawPriceVars
+        .map((r) => {
+          const last = Number(r.last_unit_cost) || 0;
+          const prev = Number(r.prev_unit_cost) || 0;
+          const pctChange = prev > 0 ? Math.round(((last - prev) / prev) * 1000) / 10 : 0;
+          return {
+            inventory_id: r.inventory_id,
+            name: r.name,
+            unit: r.unit,
+            last_unit_cost: last,
+            prev_unit_cost: prev,
+            diff_unit_cost: Math.round((last - prev) * 10000) / 10000,
+            pct_change: pctChange,
+            last_supplier: r.last_supplier,
+            last_purchase_date: r.last_purchase_date,
+            prev_purchase_date: r.prev_purchase_date,
+          };
+        })
+        .filter((r) => Math.abs(r.pct_change) >= 0.5);
 
       res.json({
         status: 'ok',
         summary: summary[0],
         waste_this_month: wasteMonth[0],
         by_category: byCategory,
-        top_valued: topValued
+        top_valued: topValued,
+        price_variations: priceVariations,
       });
     } catch (error) {
       return sendInternalError(res, error, 'No fue posible calcular la valoración de inventario.', { component: 'inventory-advanced-api' });
@@ -1731,35 +1862,43 @@ module.exports = function(app, { pool, authenticateToken }) {
           inv.purchase_unit,
           COALESCE(inv.conversion_factor, 1)::numeric(12,4) AS conversion_factor,
           COALESCE(inv.average_cost, inv.unit_cost, 0)::numeric(14,2) AS unit_cost,
-          (
-            SELECT s.name 
-            FROM pedidos_app_inventory_purchases pur
-            LEFT JOIN pedidos_app_suppliers s ON pur.supplier_id = s.id
-            WHERE pur.inventory_id = inv.id
-            ORDER BY pur.purchase_date DESC
-            LIMIT 1
+          COALESCE(
+            (
+              SELECT COALESCE(s.name, NULLIF(TRIM(pur.supplier), ''))
+              FROM pedidos_app_inventory_purchases pur
+              LEFT JOIN pedidos_app_suppliers s
+                ON pur.supplier_id = s.id OR LOWER(TRIM(s.name)) = LOWER(TRIM(pur.supplier))
+              WHERE pur.inventory_id = inv.id
+              ORDER BY pur.purchase_date DESC, pur.id DESC
+              LIMIT 1
+            ),
+            NULLIF(TRIM(inv.supplier), ''),
+            'Sin Proveedor Asignado'
           ) AS last_supplier,
           (
             SELECT s.phone 
             FROM pedidos_app_inventory_purchases pur
-            LEFT JOIN pedidos_app_suppliers s ON pur.supplier_id = s.id
-            WHERE pur.inventory_id = inv.id
-            ORDER BY pur.purchase_date DESC
+            LEFT JOIN pedidos_app_suppliers s
+              ON pur.supplier_id = s.id OR LOWER(TRIM(s.name)) = LOWER(TRIM(pur.supplier))
+            WHERE pur.inventory_id = inv.id AND s.phone IS NOT NULL
+            ORDER BY pur.purchase_date DESC, pur.id DESC
             LIMIT 1
           ) AS supplier_phone
         FROM pedidos_app_inventory inv
         WHERE inv.track_stock = true 
+          AND COALESCE(inv.status, 'Activo') <> 'Inactivo'
           AND inv.stock <= inv.min_stock
           AND COALESCE(inv.is_prepared, false) = false
-        ORDER BY (inv.min_stock - inv.stock) DESC
+        ORDER BY (inv.min_stock - GREATEST(0, inv.stock)) DESC
       `);
 
-      // Calcular cantidad sugerida para alcanzar el doble del mínimo de seguridad
+      // Calcular cantidad sugerida tomando 0 como piso para no inflar la compra con saldos negativos antiguos
       const suggestions = rows.map((item) => {
-        const stock = Number(item.stock) || 0;
+        const rawStock = Number(item.stock) || 0;
+        const effectiveStock = Math.max(0, rawStock);
         const minStock = Number(item.min_stock) || 0;
-        const targetStock = minStock * 2;
-        const deficitBase = Math.max(0, targetStock - stock);
+        const targetStock = minStock > 0 ? minStock * 2 : 1;
+        const deficitBase = Math.max(0, targetStock - effectiveStock);
         const factor = Number(item.conversion_factor) || 1;
         const suggestedPurchaseUnits = factor > 0 ? Math.ceil(deficitBase / factor) : Math.ceil(deficitBase);
         const estimatedCost = deficitBase * Number(item.unit_cost);
